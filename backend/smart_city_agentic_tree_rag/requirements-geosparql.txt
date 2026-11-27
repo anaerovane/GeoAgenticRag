@@ -1,0 +1,2 @@
+# Optional adapter parser/serialization dependency. Queries execute in Jena.
+rdflib==7.1.4

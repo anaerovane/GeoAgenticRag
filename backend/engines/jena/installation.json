@@ -1,0 +1,6 @@
+{
+  "engine": "Apache Jena GeoSPARQL Fuseki",
+  "version": "6.2.0",
+  "url": "https://repo.maven.apache.org/maven2/org/apache/jena/jena-fuseki-geosparql/6.2.0/jena-fuseki-geosparql-6.2.0.jar",
+  "sha1": "7a4e41b033d369ad5977fc5ecba573f4f774fbb7"
+}
