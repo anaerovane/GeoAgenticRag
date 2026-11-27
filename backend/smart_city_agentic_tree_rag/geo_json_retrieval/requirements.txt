@@ -1,0 +1,4 @@
+# Optional only for exact geometric predicates; attribute search uses stdlib.
+shapely>=2.0,<3
+pyproj>=3.6,<4
+

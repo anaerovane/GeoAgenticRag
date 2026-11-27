@@ -2,54 +2,42 @@
 @tailwind components;
 @tailwind utilities;
 
-html,
-body,
-#root {
-  height: 100%;
-}
-
-body {
-  background-color: #020617;
-  background-image:
-    radial-gradient(1200px 500px at 15% -10%, rgba(56, 189, 248, 0.07), transparent 60%),
-    radial-gradient(900px 420px at 90% 110%, rgba(16, 185, 129, 0.06), transparent 60%);
-}
-
-/* Thin, quiet scrollbars for the dense dark panels. */
-* {
-  scrollbar-width: thin;
-  scrollbar-color: #334155 transparent;
-}
-*::-webkit-scrollbar {
-  width: 8px;
-  height: 8px;
-}
-*::-webkit-scrollbar-track {
-  background: transparent;
-}
-*::-webkit-scrollbar-thumb {
-  background-color: #334155;
-  border-radius: 9999px;
-}
-*::-webkit-scrollbar-thumb:hover {
-  background-color: #475569;
-}
-
-select option {
-  background-color: #0f172a;
-  color: #e2e8f0;
-}
-
-/* Pulse used for the live status dot (slightly softer than Tailwind's). */
-@keyframes live-pulse {
-  0%,
-  100% {
-    opacity: 1;
-  }
-  50% {
-    opacity: 0.45;
+@layer base {
+  body {
+    @apply bg-stone-50 text-stone-900 font-sans antialiased;
   }
 }
-.live-pulse {
-  animation: live-pulse 1.6s ease-in-out infinite;
+
+@layer components {
+  .card-sharp {
+    @apply border border-stone-200 bg-white;
+  }
+  .btn-primary {
+    @apply px-6 py-3 bg-stone-900 text-white text-sm font-medium hover:bg-stone-700 transition-colors disabled:opacity-30;
+  }
+  .btn-ghost {
+    @apply px-4 py-2 text-xs font-medium text-stone-500 hover:text-stone-900 hover:bg-stone-100 transition-all;
+  }
+  .input-sharp {
+    @apply bg-white border border-stone-200 px-5 py-3.5 text-sm text-stone-900 placeholder-stone-400 focus:outline-none focus:border-stone-900 transition-colors;
+  }
+  .tag {
+    @apply text-[10px] font-mono px-1.5 py-0.5 bg-stone-100 text-stone-600;
+  }
+  .tag-blue {
+    @apply text-[10px] font-mono px-1.5 py-0.5 bg-blue-100 text-blue-700;
+  }
+  .tag-green {
+    @apply text-[10px] font-mono px-1.5 py-0.5 bg-green-100 text-green-700;
+  }
+  .tag-purple {
+    @apply text-[10px] font-mono px-1.5 py-0.5 bg-purple-100 text-purple-700;
+  }
+  .tag-yellow {
+    @apply text-[10px] font-mono px-1.5 py-0.5 bg-yellow-100 text-yellow-700;
+  }
+  .tag-red {
+    @apply text-[10px] font-mono px-1.5 py-0.5 bg-red-100 text-red-700;
+  }
 }
+

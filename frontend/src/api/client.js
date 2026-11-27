@@ -1,65 +1,85 @@
-import { readSse } from './sse.js';
-
-async function jsonFetch(path, options) {
-  const res = await fetch(path, options);
-  if (!res.ok) {
-    let detail = res.statusText;
-    try {
-      const body = await res.json();
-      detail = body?.detail?.message || body?.detail || body?.error || detail;
-    } catch {
-      /* keep statusText */
-    }
-    throw new Error(`${res.status}: ${detail}`);
-  }
-  return res.json();
-}
-
-/** GET /health -> {schema_version, status, mock, datasets} */
-export function getHealth(signal) {
-  return jsonFetch('/health', { signal });
-}
-
-/** GET /api/v1/datasets -> {default, datasets: [ids]} */
-export function getDatasets(signal) {
-  return jsonFetch('/api/v1/datasets', { signal });
-}
-
-/** GET /api/v1/history?limit= -> {queries: [{query_id, question, answer, ...}]} */
-export function getHistory(limit = 50, signal) {
-  return jsonFetch(`/api/v1/history?limit=${encodeURIComponent(limit)}`, { signal });
-}
-
-/** GET /api/v1/queries/{id}/artifacts/{name} */
-export function getArtifact(queryId, name, signal) {
-  return jsonFetch(
-    `/api/v1/queries/${encodeURIComponent(queryId)}/artifacts/${encodeURIComponent(name)}`,
-    { signal },
-  );
-}
-
 /**
- * POST /api/v1/query/stream -> yields {event, data} SSE frames.
- * Aborting `signal` cancels the underlying stream.
+ * API Client — QTroute
+ *
+ * Endpoints:
+ * - POST /api/v1/ingest          — Upload file
+ * - GET  /api/v1/ingest/files    — File list
+ * - GET  /api/v1/stats           — System stats
+ * - POST /api/v1/query           — Query (non-streaming)
+ * - POST /api/v1/query/stream    — Query (SSE streaming)
+ * - GET  /api/v1/tree/description — Description tree structure
+ * - GET  /api/v1/tree/query       — Query tree structure
  */
-export async function* streamQuery({ question, datasetId }, { signal } = {}) {
-  const body = { question };
-  if (datasetId) body.dataset_id = datasetId;
-  const res = await fetch('/api/v1/query/stream', {
+import axios from 'axios'
+
+const client = axios.create({
+  baseURL: '/api/v1',
+  timeout: 120000,
+})
+
+export default client
+
+/* ─── Ingest ─────────────────────────────────── */
+
+export async function uploadFile(file, onProgress) {
+  const fd = new FormData()
+  fd.append('file', file)
+  return client.post('/ingest', fd, {
+    headers: { 'Content-Type': 'multipart/form-data' },
+    onUploadProgress: onProgress,
+      })
+}
+
+export async function getFiles() {
+  return client.get('/ingest/files')
+}
+
+export async function getStats() {
+  return client.get('/stats')
+}
+
+/* ─── Query ───────────────────────────────────── */
+
+export async function submitQuery(query, scenario = null, mode = 'report') {
+  return client.post('/query', { query, scenario, mode })
+}
+
+export async function submitQueryStream(query, onEvent, scenario = null, mode = 'report') {
+  const resp = await fetch('/api/v1/query/stream', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(body),
-    signal,
-  });
-  if (!res.ok) {
-    let detail = res.statusText;
-    try {
-      const parsed = await res.json();
-      detail = parsed?.detail || detail;
-    } catch {
-      /* keep statusText */
+    body: JSON.stringify({ query, scenario, mode }),
+  })
+  if (!resp.ok) throw new Error('HTTP ' + resp.status)
+  const reader = resp.body.getReader()
+  const decoder = new TextDecoder()
+  let buffer = ''
+  while (true) {
+    const { done, value } = await reader.read()
+    if (done) break
+    buffer += decoder.decode(value, { stream: true })
+    const lines = buffer.split('\n')
+    buffer = lines.pop() || ''
+    for (const line of lines) {
+      if (!line.startsWith('data: ')) continue
+      onEvent(JSON.parse(line.slice(6)))
     }
-    throw new Error(`${res.status}: ${typeof detail === 'string' ? detail : JSON.stringify(detail)}`);
   }
-  yield* readSse(res);
 }
+
+/* ─── Tree ────────────────────────────────────── */
+
+export async function getDescriptionTree() {
+  return client.get('/tree/description')
+}
+
+export async function getQueryTree(queryId) {
+  return client.get(`/tree/query/${queryId}`)
+}
+
+/* ─── History ─────────────────────────────────── */
+
+export async function getHistory(limit = 50) {
+  return client.get(`/history?limit=${limit}`)
+}
+
