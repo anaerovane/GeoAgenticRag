@@ -13,13 +13,23 @@ The current release container reports MapQA and TourismQA as loaded datasets. Us
 
 ## Open the web interface
 
-The application listens on container port **8080**. Publish it on a host port when starting the image:
+The application listens on container port **8080**. The image reads the Planner/Answer provider key from `/run/secrets/longcat_api_key`; mount that secret when starting the image:
 
 ```bash
+read -rsp "Provider API key: " QTROUTE_PROVIDER_KEY
+printf '\n'
+install -m 600 /dev/null /tmp/qtroute-provider-key
+printf '%s' "$QTROUTE_PROVIDER_KEY" > /tmp/qtroute-provider-key
+unset QTROUTE_PROVIDER_KEY
+
 docker run -d --name qtroute \
   -p 18080:8080 \
+  --mount type=bind,src=/tmp/qtroute-provider-key,dst=/run/secrets/longcat_api_key,readonly \
+  --mount type=volume,src=qtroute-runtime,dst=/data \
   aerovane/geoagenticrag:qtroute-20261127
 ```
+
+The key is entered interactively and is not placed in the command history or query request. Store the mounted secret according to your server's secret-management policy.
 
 Then open:
 
