@@ -259,67 +259,16 @@ def invoke_llm(llm, prompt, **invoke_kwargs):
             request_payload, envelope_tokens=256,
         )
         if estimated_wire_tokens >= int(os.getenv("CITY_LONGCAT_AUTO_COMPACT_THRESHOLD_TOKENS", "44000")):
-            # Keep the task framing available to every evidence chunk. Without
-            # this context, later chunks can only preserve their contents
-            # verbatim because they cannot tell which records answer the task.
-            # Keep the beginning and ending of the prompt verbatim so system
-            # instructions/schema and the actual user task cannot be lost.
-            # Only the middle evidence is summarized by the model.
-            preserved_head, evidence_text, preserved_tail = split_around_tokens(prompt_text, 2_000)
-            evidence_budget = 18_000 - count_tokens(preserved_head) - count_tokens(preserved_tail) - 100
-            if evidence_budget < 1:
-                raise RuntimeError("No budget remains for semantically compacted evidence.")
-            # The complete task framing remains intact in the final prompt.
-            # For chunk relevance decisions, include only short excerpts here:
-            # repeating several thousand tokens in every chunk multiplies
-            # provider input tokens without adding evidence.
-            context_hint = (
-                "Task/instructions excerpt: "
-                + prefix_by_tokens(preserved_head, 400)
-                + "\nQuestion/constraints excerpt: "
-                + suffix_by_tokens(preserved_tail, 800)
-            )
-            compacted_prompt = compact_prompt_evidence(
-                llm,
-                evidence_text,
-                purpose=(
-                    "Semantically compact evidence for the task. Preserve facts, identifiers, measurements, "
-                    "source names, and limitations needed to answer, along with any required output constraints. "
-                    "From the evidence, "
-                    "retain only facts, entities, identifiers, values, units, sources, and limitations relevant to "
-                    "that task; preserve exact details for retained evidence. Remove irrelevant records and fields, "
-                    "not only repeated wording. Never invent facts or change retained values. Do not repeat the task "
-                    "context in your output. Use this short context only to judge relevance:\n"
-                    f"{context_hint}"
-                ),
-                target_tokens=evidence_budget,
-                chunk_tokens=24_000,
-                max_output_tokens=4096,
-                relevance_compaction=True,
-                allow_empty=True,
-            )
-            compacted_prompt = (
-                preserved_head
-                + "\n[Semantically compacted relevant evidence]\n"
-                + compacted_prompt
-                + "\n"
-                + preserved_tail
-            )
-            prompt = compacted_prompt
-            estimated_wire_tokens = count_payload_tokens(
-                {"messages": [{"role": "user", "content": compacted_prompt}], **invoke_kwargs},
+            head = prefix_by_tokens(prompt_text, 8000)
+            tail = suffix_by_tokens(prompt_text, 4000)
+            prompt = (head + "\n[Input truncated locally: middle content omitted. "
+                      "Treat missing evidence as unknown.]\n" + tail)
+            bounded_tokens = count_payload_tokens(
+                {"messages": [{"role": "user", "content": prompt}], **invoke_kwargs},
                 envelope_tokens=256,
             )
-            logger.info(
-                "LLM prompt semantically compacted before provider call: input_tokens=%d output_tokens=%d preserved_context_tokens=%d estimated_wire_tokens=%d",
-                count_tokens(prompt_text), count_tokens(compacted_prompt),
-                count_tokens(preserved_head) + count_tokens(preserved_tail), estimated_wire_tokens,
-            )
-            if estimated_wire_tokens >= int(os.getenv("CITY_LONGCAT_POST_COMPACTION_MAX_TOKENS", "46000")):
-                raise RuntimeError(
-                    "Prompt remains above the LongCat token budget after LLM compaction; "
-                    "request was not sent."
-                )
+            if bounded_tokens >= int(os.getenv("CITY_LONGCAT_POST_COMPACTION_MAX_TOKENS", "46000")):
+                raise RuntimeError("Request exceeds the token budget after local truncation.")
     if QUERY_MODE.get() == "fast":
         model = str(getattr(llm, "model_name", "")).lower()
         base = str(getattr(llm, "openai_api_base", None) or getattr(llm, "base_url", None) or

@@ -13,7 +13,7 @@ from threading import Lock, Timer
 
 import duckdb
 
-from ..llm_mode import invoke_llm
+from ..agent.tool_calls import invoke_operation
 
 logger = logging.getLogger(__name__)
 _CATALOG_LOCK = Lock()
@@ -310,7 +310,7 @@ class Text2SQLExecutor:
             f"Original request scope: {task_context}\nBranch operation: {query}\n"
             f"Target: {target}\nSource: {json.dumps(spec, ensure_ascii=False)}"
         )
-        response = invoke_llm(self.llm, prompt, max_tokens=4096,
+        response = invoke_operation(self.llm, prompt, max_tokens=4096,
             response_format={"type": "json_schema", "json_schema": {
                 "name": "direct_csv_sql", "strict": True, "schema": {
                     "type": "object", "properties": {
@@ -408,7 +408,7 @@ class Text2SQLExecutor:
                         "then include counts by candidate. Do not add a HAVING/WHERE clause requiring a winner "
                         "at every anchor; preserve per-anchor results even when winners differ. "
                     )
-            corrected = invoke_llm(self.llm,
+            corrected = invoke_operation(self.llm,
                 prompt + "\n\nThe preceding operation failed semantic validation. Correct it using this same "
                 "source and original request, without changing source data. A missing category field blocks "
                 "direct category filtering but does not block anchor lookup or coordinate-based candidate "
@@ -451,7 +451,7 @@ class Text2SQLExecutor:
                 "the requested data can be queried from the listed columns. Use only observed columns and do "
                 "not invent a category field. Return exactly the required JSON contract."
             )
-            repaired_response = invoke_llm(self.llm, repair_prompt, max_tokens=4096,
+            repaired_response = invoke_operation(self.llm, repair_prompt, max_tokens=4096,
                 response_format={"type": "json_schema", "json_schema": {
                     "name": "repair_mixed_schema_value_csv_task", "strict": True, "schema": {
                         "type": "object", "properties": {
@@ -673,7 +673,7 @@ class Text2SQLExecutor:
                             f"Zero-row SQL: {sql}\n"
                             "Return JSON with exactly operation, sql, reason."
                         )
-                        repaired_response = invoke_llm(self.llm, repair_prompt, max_tokens=2048,
+                        repaired_response = invoke_operation(self.llm, repair_prompt, max_tokens=2048,
                             response_format={"type": "json_schema", "json_schema": {
                                 "name": "repair_zero_match_spatial_anchor", "strict": True, "schema": {
                                     "type": "object", "properties": {
@@ -718,7 +718,7 @@ class Text2SQLExecutor:
                         f"Task: {query}\nTarget: {target}\nColumns: {json.dumps(spec['columns'], ensure_ascii=False)}\n"
                         f"Failed SQL: {sql}\nDuckDB error: {str(exc)[:3000]}"
                     )
-                    repaired_response = invoke_llm(self.llm, repair_prompt, max_tokens=2048,
+                    repaired_response = invoke_operation(self.llm, repair_prompt, max_tokens=2048,
                         response_format={"type": "json_schema", "json_schema": {
                             "name": "repair_direct_csv_sql", "strict": True, "schema": {
                                 "type": "object", "properties": {
@@ -753,7 +753,7 @@ class Text2SQLExecutor:
                         f"Columns: {json.dumps(spec['columns'], ensure_ascii=False)}\n"
                         f"Failed SQL: {sql[:2500]}\nMeasured validation error: {str(exc)[:700]}"
                     )
-                    repaired_response = invoke_llm(self.llm, repair_prompt, max_tokens=2048,
+                    repaired_response = invoke_operation(self.llm, repair_prompt, max_tokens=2048,
                         response_format={"type": "json_schema", "json_schema": {
                             "name": "repair_oversized_direct_csv_sql", "strict": True, "schema": {
                                 "type": "object", "properties": {
@@ -920,7 +920,7 @@ class Text2SQLExecutor:
             f"Task: {query}\nTarget: {target}\nColumns: {json.dumps(columns, ensure_ascii=False)}\n"
             f"Invalid SQL: {sql}\nDuckDB parser error: {str(error)[:3000]}"
         )
-        response = invoke_llm(self.llm, prompt, max_tokens=2048,
+        response = invoke_operation(self.llm, prompt, max_tokens=2048,
             response_format={"type": "json_schema", "json_schema": {
                 "name": "repair_csv_sql_parse_error", "strict": True, "schema": {
                     "type": "object", "properties": {
@@ -963,7 +963,7 @@ class Text2SQLExecutor:
             f"Task: {query}\nTarget: {target}\nColumns: {json.dumps(columns, ensure_ascii=False)}\n"
             f"Invalid SQL: {sql}\nReferenced tables: {json.dumps(sorted(referenced_tables))}"
         )
-        response = invoke_llm(self.llm, prompt, max_tokens=2048,
+        response = invoke_operation(self.llm, prompt, max_tokens=2048,
             response_format={"type": "json_schema", "json_schema": {
                 "name": "repair_csv_source_reference", "strict": True, "schema": {
                     "type": "object", "properties": {

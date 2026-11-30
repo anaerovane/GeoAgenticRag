@@ -183,7 +183,8 @@ class MainAgent:
         self._follow_up_embedding_lock = Lock()
 
     def execute_tool(self, original_query: str, node: dict, retrieval_result: dict,
-                     prediction_scenario: Optional[dict] = None, operation_cache=None) -> dict:
+                     prediction_scenario: Optional[dict] = None, operation_cache=None,
+                     query_memory=None) -> dict:
         result = dict(retrieval_result)
         result['available_tools'] = self.tool_registry.list_tools()
         available_evidence = list({item["node_id"]: item for item in
@@ -510,7 +511,15 @@ class MainAgent:
                     logger.info("Node %s %s tool execution started (%d pointers)",
                                 node.get("node_id"), tool_name, len(pointers))
                     with self._tool_locks.get(tool_name, nullcontext()):
-                        tool_result = tool.execute(**tool_kwargs)
+                        from .tool_calls import execute_model_tool
+
+                        if self.llm is None:
+                            raise RuntimeError("Query tools require a configured model for tool calls.")
+                        tool_result = execute_model_tool(
+                            self.llm, tool_name, tool, tool_kwargs, tool_query,
+                            memory=query_memory, operation_cache=operation_cache, node_id=node.get("node_id", ""),
+                            retrieval_task=str(node.get("query", "")),
+                        )
                     logger.info("Node %s %s tool execution completed in %.1fs",
                                 node.get("node_id"), tool_name, perf_counter() - phase_started)
                 except Exception as exc:

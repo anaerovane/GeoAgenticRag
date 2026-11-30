@@ -327,9 +327,3 @@ class Text2SQLRepairTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
-
-
-
-
-
-

@@ -86,6 +86,14 @@ curl -N -X POST "$QTROUTE_URL/api/v1/query/stream" \
   -d '{"query":"Find facilities in the selected area","dataset_id":"mapqa","mode":"report","answer_format":"text"}'
 ```
 
+For live terminal progress and a full JSON file saved after completion, use the bundled CLI:
+
+```bash
+python3 qtroute_cli.py "Find facilities in the selected area" --dataset mapqa --mode report --output-dir query-results
+```
+
+It prints incoming planning, node, tool, JEV, and evidence events, then saves the complete response to `query-results/<query_id>.json`. It uses the SSE endpoint with `include_result=true`; the server sends the full result event after query completion. The Docker image must be rebuilt with this backend change before this CLI option is available in that image.
+
 Other useful endpoints:
 
 | Endpoint | Purpose |
@@ -135,3 +143,39 @@ LongCat request preflight and automatic compaction use token counts. The bundled
 Docker Hub release tags: [`qtroute-20261127`](https://hub.docker.com/layers/aerovane/geoagenticrag/qtroute-20261127/images/) and [`latest`](https://hub.docker.com/layers/aerovane/geoagenticrag/latest/images/).
 
 The pinned Jena GeoSPARQL Fuseki version and checksum are recorded in `backend/engines/jena/installation.json`. A source deployment must download and verify that pinned Maven artifact before enabling the standalone Fuseki engine; the Docker release includes it.
+
+### Query execution interfaces
+
+| Interface | Access |
+| --- | --- |
+| Health | `GET /health` |
+| Dataset discovery | `GET /api/v1/datasets` |
+| Query | `POST /api/v1/query` |
+| Query with live events | `POST /api/v1/query/stream` (SSE) |
+| Query tree | `GET /api/v1/tree/query/{query_id}` |
+| OpenAPI registry | `GET /openapi.json`, interactive UI at `/docs` |
+
+Model tools are internal to query execution. The server binds source files before allowing a call. The registry offers the selected node executor and, for table nodes, `lookup_exact_name(name)`. After each result, the node's model can call `refine_query(query)` on the same sources, inspect an oversized result with `read_result_page(section, offset)`, or report completion through `complete_task(status, reason)`. `CITY_TOOL_AGENT_MAX_STEPS` defaults to 16 follow-up calls per node. If the model cannot complete the task within that budget, the node reports incomplete and retains its evidence. Tool results and validation errors with a usable call ID are paired to that call.
+
+### Optional PostGIS OSM index
+
+QTroute can use PostGIS to filter local OSM points by radius with a GiST index.
+The importer mirrors the OSM point snapshot already used by QTroute. OSM ways
+and relations keep their representative point coordinates.
+
+With PostGIS installed and a database provisioned, install the backend
+requirements. Set `CITY_OSM_POSTGIS_DSN` via server configuration or a secret,
+then import the same SQLite snapshot that the backend uses:
+
+```bash
+PYTHONPATH=backend python -m smart_city_agentic_tree_rag.tools.osm_postgis /path/to/amenities.sqlite
+```
+
+The import role needs permission to create the extension and the
+`qtroute_osm` schema, or permission to use a schema already provisioned by an
+administrator. The service role only needs read access. Configure the service
+with `CITY_OSM_POSTGIS_DSN`, the original `CITY_OSM_LOCAL_DB` for snapshot metadata
+and other SQLite-specific operations, and the matching `CITY_OSM_LOCAL_DB_REGION`.
+With the DSN unset, the existing SQLite spatial path remains active.
+
+See the [local CLI guide](CLI_GUIDE.md) for streaming queries, dataset discovery, and memory inspection.

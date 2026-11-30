@@ -161,7 +161,9 @@ class Orchestrator:
         executed_count = 0
         branch_events = Queue()
         from ..geo_json_retrieval.request_cache import RequestMemo
+        from .query_memory import QueryMemory
         operation_cache = RequestMemo()
+        query_memory = QueryMemory()
 
         def attach_evidence(node_id: str, result: dict) -> list[str]:
             retrieved = result.get("retrieved_nodes", []) or []
@@ -265,7 +267,8 @@ class Orchestrator:
             else:
                 result = self.main_agent.execute_tool(user_query, node, retrieval_result,
                                                       prediction_scenario=prediction_scenario,
-                                                      operation_cache=operation_cache)
+                                                      operation_cache=operation_cache,
+                                                      query_memory=query_memory)
             timing["main_agent_tool_ms"] = (perf_counter() - started) * 1000
             logger.info("Branch %s tool execution completed in %.1f ms", node_id, timing["main_agent_tool_ms"])
             emit("node_stage", {"node_id": node_id, "stage": "tool_execution", "state": "completed",
@@ -442,6 +445,7 @@ class Orchestrator:
                 answer_basis[json.dumps(basis, ensure_ascii=False, sort_keys=True, default=str)] = basis
         return {
             "answer": answer,
+            "short_term_memory": query_memory.snapshot(),
             "answer_basis": list(answer_basis.values()),
             "evidence_report": evidence_tree.generate_report(),
             "evidence_conclusion": evidence_tree.get_structured_conclusion(),
@@ -913,30 +917,24 @@ class Orchestrator:
             {"messages": [{"role": "user", "content": prompt}]}, envelope_tokens=256,
         )
         if estimated_wire_tokens >= int(os.getenv("CITY_LONGCAT_AUTO_COMPACT_THRESHOLD_TOKENS", "44000")):
-            compacted_evidence = compact_prompt_evidence(
-                self.main_agent.llm,
-                evidence_text,
-                purpose=(
-                    "Prepare the evidence section for the final answer. Preserve every requested result, "
-                    "measured value, entity name, source file, method, unit, evidence ID, ambiguity, and "
-                    "material limitation. Remove only duplicated phrasing and redundant representation; "
-                    "do not infer missing facts or change measurements."
-                ),
-                target_tokens=16_000,
-                chunk_tokens=8_000,
-                max_output_tokens=1536,
+            from ..token_budget import prefix_by_tokens, suffix_by_tokens
+
+            compacted_evidence = (
+                prefix_by_tokens(evidence_text, 10_000)
+                + "\n[Evidence truncated locally. Omitted records are not evidence of absence.]\n"
+                + suffix_by_tokens(evidence_text, 5_000)
             )
             prompt = prompt.replace(evidence_text, compacted_evidence, 1)
             estimated_wire_tokens = count_payload_tokens(
                 {"messages": [{"role": "user", "content": prompt}]}, envelope_tokens=256,
             )
             logger.info(
-                "Final answer evidence LLM-compacted: input_tokens=%d output_tokens=%d estimated_wire_tokens=%d",
+                "Final answer evidence truncated locally: input_tokens=%d output_tokens=%d estimated_wire_tokens=%d",
                 count_tokens(evidence_text), count_tokens(compacted_evidence), estimated_wire_tokens,
             )
             if estimated_wire_tokens >= int(os.getenv("CITY_LONGCAT_POST_COMPACTION_MAX_TOKENS", "46000")):
                 raise RuntimeError(
-                    "Final answer prompt remains above the outbound token budget after semantic compaction; "
+                    "Final answer prompt remains above the outbound token budget after local truncation; "
                     "request was not sent."
                 )
         answer_options = {}
@@ -965,7 +963,6 @@ class Orchestrator:
                 "name": "ranked_poi_answer", "strict": True, "schema": ranked_schema}}
         elif ANSWER_FORMAT.get() != "text":
             raise ValueError("Unsupported answer output format")
-        import os
         from pathlib import Path
         from uuid import uuid4
         runtime = os.environ.get("CITY_DATA_DIR")
@@ -1000,4 +997,3 @@ class Orchestrator:
 
 
 MainAgentOrchestrator = Orchestrator
-
