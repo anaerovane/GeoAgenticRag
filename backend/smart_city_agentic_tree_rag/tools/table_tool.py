@@ -355,7 +355,7 @@ class TableTool(ToolInterface):
         }
         prompt = (
             "Determine which OpenStreetMap candidate objects, if any, represent the named source entity in the question. "
-            "Return only schema-valid JSON. Use the names, tags, category, coordinates, measured distance, and question "
+            "Submit one tool call. Use the names, tags, category, coordinates, measured distance, and question "
             "context together. Distance is evidence, not a hard cutoff: do not automatically accept or reject an object "
             "because it is within or beyond 5 metres. A close object may be a different nearby business; a differently "
             "named object may be the same venue only when the available evidence supports that identity. Select only "
@@ -363,19 +363,63 @@ class TableTool(ToolInterface):
             "If identity is uncertain, set abstain=true and select no objects. Multiple objects may be selected only when "
             "they independently represent the named entity. Explain the evidence briefly in reason.\n"
             f"Question: {question}\nSource entity: {anchor_name}\n"
-            f"Source coordinates: {json.dumps([{'lat': lat, 'lon': lon} for lat, lon in anchor_rows])}\n"
-            f"OSM candidates: {json.dumps(candidates, ensure_ascii=False, default=str)}"
         )
-        response = invoke_llm(llm_client, prompt, max_tokens=1800, response_format={
-            "type": "json_schema", "json_schema": {"name": "osm_entity_association", "strict": True,
-                                                       "schema": schema}})
-        if (getattr(response, "response_metadata", {}) or {}).get("finish_reason") == "length":
-            raise ValueError("OSM entity association prompt reached its token limit.")
-        decision = json.loads(response.content)
-        selected_refs = decision.get("selected_feature_refs", [])
-        unknown_refs = set(selected_refs) - set(refs)
-        if unknown_refs:
-            raise ValueError(f"OSM association selected objects outside the candidate set: {sorted(unknown_refs)}")
+        from ..token_budget import count_payload_tokens
+
+        # Prefer direct name matches, then measured distance. Preserve whole
+        # candidate records and report how many were omitted.
+        candidates.sort(key=lambda item: (
+            str(item.get("name") or "").casefold() != anchor_name.casefold(),
+            item["distance_from_anchor_m"] if item["distance_from_anchor_m"] is not None else float("inf"),
+            item["object_ref"],
+        ))
+        preview = candidates[:40]
+        while preview and count_payload_tokens(preview) > 4000:
+            preview.pop()
+        omitted = len(candidates) - len(preview)
+        context = {
+            "anchor_coordinate_count": len(anchor_rows),
+            "candidate_count": len(candidates),
+            "omitted_candidate_count": omitted,
+            "truncated": bool(omitted),
+            "candidates": preview,
+        }
+        prompt += (
+            "\nReview only the displayed candidates. If the preview cannot support a decision, "
+            "abstain. Omitted candidates were not reviewed.\n"
+            + json.dumps(context, ensure_ascii=False, default=str)
+        )
+        shown_refs = {item["object_ref"] for item in preview}
+        function_name = "submit_osm_association"
+        schema["properties"]["selected_feature_refs"]["items"] = {
+            "type": "string", **({"enum": sorted(shown_refs)} if shown_refs else {}),
+        }
+        tool = {"type": "function", "function": {
+            "name": function_name, "strict": True, "parameters": schema,
+            "description": "Submit an evidence-backed selection or abstain.",
+        }}
+        for attempt in range(2):
+            response = invoke_llm(
+                llm_client, prompt, max_tokens=1800, tools=[tool],
+                tool_choice={"type": "function", "function": {"name": function_name}},
+            )
+            calls = getattr(response, "tool_calls", None) or []
+            call = calls[0] if len(calls) == 1 else {}
+            decision = call.get("args")
+            if (call.get("name") == function_name and isinstance(decision, dict)
+                    and set(decision) == {"selected_feature_refs", "abstain", "reason"}
+                    and type(decision["abstain"]) is bool and isinstance(decision["reason"], str)
+                    and isinstance(decision["selected_feature_refs"], list)
+                    and all(isinstance(ref, str) and ref in shown_refs
+                            for ref in decision["selected_feature_refs"])
+                    and bool(decision["selected_feature_refs"]) != decision["abstain"]):
+                break
+            prompt += ("\nPrevious response failed validation. Emit exactly one submit_osm_association "
+                       "tool call. Use only displayed object IDs or abstain with an empty list.")
+        else:
+            decision = {"selected_feature_refs": [], "abstain": True,
+                        "reason": "The model did not return a valid association tool call."}
+        selected_refs = decision["selected_feature_refs"]
         selected = [] if decision.get("abstain") else [refs[key] for key in dict.fromkeys(selected_refs)]
         evidence["features"] = selected
         evidence["categories"] = sorted({item["category"] for item in selected if item.get("category")})
@@ -384,12 +428,14 @@ class TableTool(ToolInterface):
             "reason": str(decision.get("reason", "")),
             "abstained": bool(decision.get("abstain")),
             "candidate_count": len(candidates),
+            "reviewed_candidate_count": len(preview),
+            "omitted_candidate_count": omitted,
             "selected_feature_refs": [f"{item['feature'].get('type')}/{item['feature'].get('id')}"
                                       for item in selected],
         }
         evidence["source_binding"] = "prompt_assessed_osm_entity_association"
         if not selected:
-            evidence["status"] = "incomplete" if evidence.get("errors") else "no_match"
+            evidence["status"] = "incomplete" if omitted or decision["abstain"] or evidence.get("errors") else "no_match"
         elif not evidence.get("errors"):
             evidence["status"] = "verified"
         return evidence
@@ -540,6 +586,27 @@ class TableTool(ToolInterface):
                 "trace": ["Read exactly one DataSeries row from the retrieved source CSV.",
                           f"Fit OLS over {start_year}-{end_year} and evaluated the fitted line at {target_year}."]}
 
+    def lookup_exact_name(self, name: str, pointers: list[dict]) -> dict:
+        """Read exact coordinate records from the server-bound files."""
+        from .point_sources import load_point_records
+
+        def canonical(value: str) -> str:
+            return " ".join(unicodedata.normalize("NFKC", value).casefold().split())
+
+        if not name.strip() or len(name) > 300:
+            raise ValueError("Place name must contain between 1 and 300 characters.")
+        records = [record for record in load_point_records(pointers)
+                   if canonical(record["name"]) == canonical(name)]
+        rows = [{"Name": row["name"], "Lat": row["lat"], "Long": row["lon"]}
+                for row in records]
+        summary = f"Exact-name lookup for {name!r} returned {len(rows)} coordinate rows."
+        return {"tool_used": "table", "status": "completed" if rows else "no_match",
+                "summary": summary, "conclusion": summary,
+                "data": {"rows": rows, "row_count": len(rows),
+                         "columns": ["Name", "Lat", "Long"],
+                         "lookup": {"column": "Name", "operator": "exact_casefold_match", "value": name},
+                         "source_files_used": sorted({row.get("source_file", "") for row in records})}}
+
     def execute(self, query: str, target: str, pointers: list[dict],
                 llm_client=None, original_query: str | None = None,
                 task_kind: str | None = None) -> dict:
@@ -601,7 +668,7 @@ class TableTool(ToolInterface):
                 # distances, or by the existing exact-name/1m evidence rule when
                 # no model client is supplied.
                 candidate_evidence = nearby_amenity_tags(
-                    anchor_rows, radius_m=100.0, anchor_name=anchor_name,
+                    anchor_rows, radius_m=100.0, anchor_name=anchor_name, exclude_anchor=False,
                 )
                 candidate_features = candidate_evidence.get("features", [])
                 evidence = {

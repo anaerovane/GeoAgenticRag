@@ -513,7 +513,7 @@ def _request_overpass_json(query: str, timeout: float) -> dict:
 def nearby_amenity_tags(anchors: list[tuple[float, float]], radius_m: float = 100,
                        source_records: list[dict] | None = None,
                        predicates: list[tuple[str, str]] | None = None,
-                       anchor_name: str | None = None) -> dict:
+                       anchor_name: str | None = None, *, exclude_anchor: bool = True) -> dict:
     """Return distinct OSM amenity tags observed inside a metric radius of anchors.
 
     Unlike candidate-name history matching, this operation queries the actual
@@ -548,7 +548,7 @@ def nearby_amenity_tags(anchors: list[tuple[float, float]], radius_m: float = 10
             if not category:
                 continue
             feature_name = str(tags.get("name", "")).strip()
-            if anchor_name and feature_name.casefold() == anchor_name.strip().casefold():
+            if exclude_anchor and anchor_name and feature_name.casefold() == anchor_name.strip().casefold():
                 excluded_anchor_features.append({
                     "type": item.get("type"), "id": item.get("id"), "name": feature_name,
                     "reason": "The OSM feature name matches the named radius-query anchor.",
@@ -627,7 +627,7 @@ def nearby_amenity_tags(anchors: list[tuple[float, float]], radius_m: float = 10
                 active_category = str(tags.get("amenity", "")).strip()
                 disused_category = str(tags.get("disused:amenity", "")).strip()
                 feature_name = str(tags.get("name", "")).strip()
-                if anchor_name and feature_name.casefold() == anchor_name.strip().casefold():
+                if exclude_anchor and anchor_name and feature_name.casefold() == anchor_name.strip().casefold():
                     excluded_anchor_features.append({
                         "type": item.get("type"), "id": item.get("id"), "name": feature_name,
                         "reason": "The OSM feature name matches the named radius-query anchor.",
@@ -1287,6 +1287,15 @@ def _local_map_elements(anchors: list[tuple[float, float]], predicates: list[tup
     wanted_tags = {f"{key}={value}" for key, value in predicates or []}
     wanted_tags.update(f"disused:{key}={value}" for key, value in predicates or [])
     wanted_names = {_candidate_name_key(name) for name in candidate_names or [] if str(name).strip()}
+    postgis_dsn = os.getenv("CITY_OSM_POSTGIS_DSN", "").strip()
+    if postgis_dsn:
+        from .osm_postgis import nearby_features
+
+        metadata = _local_index_metadata(db_path)
+        return nearby_features(
+            postgis_dsn, anchors, radius_m, wanted_tags, wanted_names,
+            metadata.get("source_file_mtime_utc"), _candidate_name_key,
+        )
     connection = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=15)
     elements = {}
     try:

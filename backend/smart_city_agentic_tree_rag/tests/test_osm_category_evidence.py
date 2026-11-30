@@ -173,9 +173,11 @@ class OSMCategoryEvidenceTests(unittest.TestCase):
                          "lat": 40.00002, "lon": -88.0,
                          "tags": {"amenity": "restaurant", "name": "Current Restaurant"}}}
         ]}
-        response = Mock(content='{"selected_feature_refs":["node/13"],"abstain":false,'
-                               '"reason":"The restaurant is co-located with the named source point."}',
-                        response_metadata={})
+        response = Mock(tool_calls=[{
+            "id": "association-1", "name": "submit_osm_association",
+            "args": {"selected_feature_refs": ["node/13"], "abstain": False,
+                     "reason": "The restaurant is co-located with the named source point."},
+        }], response_metadata={})
         with patch("smart_city_agentic_tree_rag.llm_mode.invoke_llm", return_value=response) as invoke:
             result = TableTool._prompt_scope_amenity_evidence(
                 evidence, "What amenity is at Former Restaurant?", "Former Restaurant",

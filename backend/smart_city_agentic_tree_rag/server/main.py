@@ -633,6 +633,50 @@ async def list_datasets():
 
 
 # ─── Query ─────────────────────────────────────────
+from concurrent.futures import ThreadPoolExecutor
+
+_memory_writer = ThreadPoolExecutor(max_workers=1, thread_name_prefix="query-memory")
+
+
+def _save_query_memory(db_path, query_id, notes):
+    import sqlite3
+    from contextlib import closing
+
+    try:
+        with closing(sqlite3.connect(str(db_path), timeout=10)) as conn, conn:
+            conn.execute("""CREATE TABLE IF NOT EXISTS query_memory_history (
+                         query_id TEXT PRIMARY KEY, notes_json TEXT NOT NULL)""")
+            conn.execute("INSERT OR REPLACE INTO query_memory_history VALUES (?, ?)",
+                         (query_id, json.dumps(notes, ensure_ascii=False)))
+    except (OSError, sqlite3.Error):
+        logger.exception("Could not persist query memory for %s", query_id)
+
+
+def _queue_query_memory(tree, query_id, result):
+    _memory_writer.submit(_save_query_memory, tree.store.db_path, query_id,
+                          result.get("short_term_memory", []))
+
+
+@app.get("/api/v1/query/{query_id}/memory")
+async def read_query_memory(query_id: str, dataset_id: str = Query("mapqa")):
+    """Read saved notes for one query. These records are not used for recall."""
+    def read():
+        import sqlite3
+        from contextlib import closing
+
+        path = get_dataset_tree(dataset_id).store.db_path.resolve()
+        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as conn:
+            if not conn.execute("SELECT 1 FROM sqlite_master WHERE name = 'query_memory_history'").fetchone():
+                return None
+            return conn.execute("SELECT notes_json FROM query_memory_history WHERE query_id = ?",
+                                (query_id,)).fetchone()
+
+    row = await asyncio.to_thread(read)
+    if row is None:
+        raise HTTPException(404, "Query memory is not yet available.")
+    return {"query_id": query_id, "short_term_memory": json.loads(row[0])}
+
+
 @app.post("/api/v1/query")
 async def query(request: QueryRequest):
     """Query (non-streaming)"""
@@ -673,11 +717,12 @@ async def query(request: QueryRequest):
         rounds=result.get("rounds", 0),
         query_tree=json.dumps(result.get("query_tree", {}), ensure_ascii=False),
     )
+    _queue_query_memory(tree, query_id, result)
     return result
 
 
 @app.post("/api/v1/query/stream")
-async def query_stream(request: QueryRequest):
+async def query_stream(request: QueryRequest, include_result: bool = Query(False)):
     """查询 (SSE 流式) — 实时输出每个节点执行进度"""
     import asyncio
     from queue import Queue, Empty
@@ -712,6 +757,7 @@ async def query_stream(request: QueryRequest):
                 rounds=result.get("rounds", 0),
                 query_tree=json.dumps(result.get("query_tree", {}), ensure_ascii=False),
             )
+            _queue_query_memory(tree, query_id, result)
             event_queue.put({"event": "answer", "data": {
                 "answer": result.get('answer', ''),
                 "query_id": query_id,
@@ -722,6 +768,8 @@ async def query_stream(request: QueryRequest):
                 "query_id": query_id,
                 "execution_timing": result.get("execution_timing", {}),
             }})
+            if include_result:
+                event_queue.put({"event": "result", "data": result})
         except Exception as e:
             logger.exception("Streaming query failed for query_id=%s", query_id)
             event_queue.put({"event": "error", "data": {"message": str(e)}})

@@ -575,7 +575,7 @@ class GeoSPARQLTool(ToolInterface):
 
     def execute(self, query: str, target: str, pointers: list[dict], llm_client=None,
                 input_results: list[dict] | None = None) -> dict:
-        from ..llm_mode import invoke_llm
+        from ..agent.tool_calls import invoke_operation
         manifest = self.binding(pointers)
         osm_result = self._execute_osm_candidate_distances(query, pointers, input_results or [], manifest)
         if osm_result is not None:
@@ -606,7 +606,7 @@ class GeoSPARQLTool(ToolInterface):
             f"Task: {query}\nTarget: {target}\nBinding manifest: {json.dumps(manifest, ensure_ascii=False)}\n"
             f"Output schema: {json.dumps(schema)}"
         )
-        response = invoke_llm(llm_client, prompt, max_tokens=4096, response_format={
+        response = invoke_operation(llm_client, prompt, max_tokens=4096, response_format={
             "type": "json_schema", "json_schema": {"name": "source_bound_geosparql_spec", "strict": True,
                 "schema": schema}})
         if (getattr(response, "response_metadata", {}) or {}).get("finish_reason") == "length":
@@ -642,7 +642,7 @@ class GeoSPARQLTool(ToolInterface):
                     "reference_filters or reference_subject, exclude_reference=true, and the observed label and "
                     "coordinate predicates in select_predicates. Keep only predicates present in the manifest."
                 )
-                corrected = invoke_llm(llm_client, correction_prompt, max_tokens=4096, response_format={
+                corrected = invoke_operation(llm_client, correction_prompt, max_tokens=4096, response_format={
                     "type": "json_schema", "json_schema": {"name": "source_bound_geosparql_spec", "strict": True,
                         "schema": schema}})
                 if (getattr(corrected, "response_metadata", {}) or {}).get("finish_reason") == "length":

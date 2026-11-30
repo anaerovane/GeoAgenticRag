@@ -18,6 +18,7 @@ from shapely import make_valid
 from shapely.validation import explain_validity
 
 from ..llm_mode import invoke_llm
+from ..agent.tool_calls import invoke_operation
 from ..token_budget import count_payload_tokens, count_tokens, prefix_by_tokens
 
 logger = logging.getLogger(__name__)
@@ -782,7 +783,7 @@ class SpatialContractExecutor:
             prompt_compaction_stats["profiles"], catalog_compaction_stats["catalog_values_omitted"], original_producer_tokens,
             count_payload_tokens(prompt_producer_evidence),
         )
-        response = invoke_llm(self.llm, prompt,
+        response = invoke_operation(self.llm, prompt,
             max_tokens=2048, response_format={"type": "json_schema", "json_schema": {
                 "name": "spatial_operation", "strict": True, "schema": schema}})
         if (getattr(response, "response_metadata", {}) or {}).get("finish_reason") == "length":
