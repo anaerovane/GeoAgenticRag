@@ -122,11 +122,17 @@ class Text2SQLExecutor:
         sql_by_table = {result["file"]: result["sql"] for result in results}
         summary = (f"DuckDB queried {len(results)} original file(s) directly; returned {len(rows)} rows. "
                    f"SQL: {json.dumps(sql_by_table, ensure_ascii=False)}.")
+        has_more = any(item.get("has_more") for item in results)
+        gap = "Only a prefix of the SQL result was retained. The total row count is unknown."
+        if has_more:
+            summary += " " + gap
         return {
             "summary": summary, "conclusion": summary, "tool_used": "table",
-            "status": "completed" if rows else "no_match",
-            "evidence_gaps": [] if rows else ["The generated query matched no rows."],
+            "status": "incomplete" if has_more else ("completed" if rows else "no_match"),
+            "evidence_gaps": [gap] if has_more else ([] if rows else ["The generated query matched no rows."]),
             "data": {"sql_by_table": sql_by_table, "rows": rows, "row_count": len(rows),
+                     "has_more": has_more,
+                     "minimum_row_count": sum(item.get("minimum_row_count", item["row_count"]) for item in results),
                      "tables": [{key: value for key, value in item.items() if key != "rows"}
                                 for item in results],
                      "source_files_used": [item["file"] for item in results]},
@@ -303,7 +309,7 @@ class Text2SQLExecutor:
             "or hardcode coordinates from model knowledge or a planner branch. "
             "Source columns are authoritative for THIS file only. A required field missing from this file "
             "must yield unsupported, not an invented column, synthetic row ID or a substitute predicate. "
-            f"HARD OUTPUT LIMIT: return fewer than {limit} rows (maximum {limit - 1}). Design SQL to meet "
+            f"The executor retains up to {limit} rows and marks any further rows as omitted. Design SQL to meet "
             "this limit before execution; never return a broad table and rely on truncation. "
             + spatial_guidance + metric_instruction +
             "If unsupported, return sql null and explain why. Do not invent evidence.\n"
@@ -635,17 +641,21 @@ class Text2SQLExecutor:
                               else f"WITH source_1 AS ({source}) {sql}")
                 timer = Timer(timeout, connection.interrupt)
                 timer.daemon = True
+                from .sql_audit import sql_attempts
+
+                audit = sql_attempts.get()
+                entry = {"sql": sql, "executed_sql": executable, "source": str(path)}
+                if audit is not None:
+                    audit.append(entry)
                 timer.start()
                 try:
                     cursor = connection.execute(executable)
                     columns = [item[0] for item in cursor.description]
                     records = cursor.fetchmany(limit + 1)
-                    if len(records) >= limit:
-                        raise ValueError(
-                            f"Result reaches the hard output cap of {limit} rows and may be truncated, "
-                            "so no partial result is accepted."
-                        )
-                    rows = [dict(zip(columns, row)) for row in records]
+                    entry["rows_read"] = len(records)
+                    has_more = len(records) > limit
+                    entry.update(has_more=has_more, rows_returned=min(limit, len(records)))
+                    rows = [dict(zip(columns, row)) for row in records[:limit]]
                     if coordinate_source and rows:
                         self._validate_coordinate_provenance(connection, source, spec["columns"], rows)
                     if (not rows and coordinate_source and spatial_request and not candidate_operation
@@ -695,6 +705,7 @@ class Text2SQLExecutor:
                     break
                 except (duckdb.BinderException, duckdb.ParserException,
                         duckdb.CatalogException, duckdb.ConversionException) as exc:
+                    entry.update(error_type=type(exc).__name__, error=str(exc)[:1200])
                     scoped_sql = self._scope_qualify_aliases(sql, spec["columns"])
                     if scoped_sql and scoped_sql != sql and attempt < execution_repair_budget:
                         sql = scoped_sql
@@ -739,7 +750,8 @@ class Text2SQLExecutor:
                                    path.name, type(exc).__name__)
                     sql = repaired["sql"]
                 except ValueError as exc:
-                    if not str(exc).startswith(("Result reaches the hard output cap", "Coordinate provenance: ")) or attempt >= execution_repair_budget:
+                    entry.update(error_type=type(exc).__name__, error=str(exc)[:1200])
+                    if not str(exc).startswith("Coordinate provenance: ") or attempt >= execution_repair_budget:
                         raise
                     repair_prompt = (
                         "Rewrite the failed query as one concise, read-only SELECT/WITH SELECT over source_1. "
@@ -769,15 +781,19 @@ class Text2SQLExecutor:
                                 "operation": "unsupported", "reason": repaired["reason"],
                                 "engine": "duckdb_direct_csv"}
                     if not isinstance(repaired["sql"], str) or not repaired["sql"].strip():
-                        raise ValueError("LongCat oversized-result repair returned no query.") from exc
-                    logger.warning("LongCat bounded generated SQL for %s after row-limit failure", path.name)
+                        raise ValueError("LongCat coordinate validation repair returned no query.") from exc
+                    logger.warning("LongCat bounded generated SQL for %s after coordinate validation failure", path.name)
                     sql = repaired["sql"]
+                except Exception as exc:
+                    entry.update(error_type=type(exc).__name__, error=str(exc)[:1200])
+                    raise
                 finally:
                     timer.cancel()
         logger.info("DuckDB direct CSV query completed: %s (%d rows)", path.name, len(rows))
         return {"file": path.name, "path": spec["path"], "sql": sql,
                 "columns": columns, "rows": rows, "row_count": len(rows), "engine": "duckdb_direct_csv",
-                "distance_metric": distance_metric or "declared_by_source_SQL"}
+                "distance_metric": distance_metric or "declared_by_source_SQL",
+                "has_more": has_more, "minimum_row_count": len(rows) + int(has_more)}
 
     @staticmethod
     def _validate_coordinate_provenance(connection, source, columns, rows):

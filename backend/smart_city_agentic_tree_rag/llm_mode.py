@@ -19,6 +19,7 @@ ANSWER_FORMAT = ContextVar("answer_format", default="text")
 DATASET_REGION = ContextVar("dataset_region", default=os.getenv("CITY_DATASET_REGION", ""))
 QUERY_ID = ContextVar("query_id", default="")
 QUERY_USAGE = ContextVar("query_usage", default=None)
+QUERY_ABLATION = ContextVar("query_ablation", default=frozenset())
 logger = logging.getLogger(__name__)
 _MAX_CONCURRENT_LLM_REQUESTS = int(os.getenv("CITY_LLM_MAX_CONCURRENT_REQUESTS", "3"))
 if not 1 <= _MAX_CONCURRENT_LLM_REQUESTS <= 32:
@@ -70,6 +71,11 @@ class QueryUsageLedger:
 
 def current_query_id():
     return QUERY_ID.get()
+
+
+def is_component_removed(name: str) -> bool:
+    """Return whether this request explicitly removes a named method component."""
+    return name in QUERY_ABLATION.get()
 
 
 def record_current_llm_request():

@@ -51,18 +51,15 @@ class RequiredTreeDepthTests(unittest.TestCase):
                   "children": []}]
         planner._validate_layer_evidence_goals(valid)
 
-    def test_shallow_tree_cannot_pass_in_either_mode(self):
+    def test_shallow_tree_is_valid_when_it_has_real_dependencies(self):
         for mode in [True, False]:
-            with self.assertRaisesRegex(ValueError, "fewer than 3 query levels"):
-                Planner._validate_minimum_structure(chain(2), fast_mode=mode)
+            Planner._validate_minimum_structure(chain(2), fast_mode=mode)
 
-    def test_depth_without_any_if_branch_is_rejected(self):
-        with self.assertRaisesRegex(ValueError, "conditional"):
-            Planner._validate_minimum_structure(chain(conditional=False))
+    def test_tree_without_if_branch_is_valid_when_no_outcome_branching_is_needed(self):
+        Planner._validate_minimum_structure(chain(conditional=False))
 
-    def test_only_unresolved_branch_cannot_supply_required_depth(self):
-        with self.assertRaisesRegex(ValueError, "completed-result path"):
-            Planner._validate_minimum_structure(chain(success_path=False))
+    def test_unresolved_only_path_does_not_get_rejected_for_missing_filler_depth(self):
+        Planner._validate_minimum_structure(chain(success_path=False))
 
     def test_real_completed_conditional_chain_is_accepted(self):
         Planner._validate_minimum_structure(chain(), fast_mode=True)

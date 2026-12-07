@@ -9,6 +9,10 @@ QTroute is a geographic question-answering application built around a query-tree
 - **Inference components:** JEV for query-tree decisions and a MapQA reranker, alongside the configured Planner/Answer provider and retrieval components.
 - **Published image:** the runnable Docker release is published at [Docker Hub](https://hub.docker.com/r/aerovane/geoagenticrag).
 
+## Unified experiment APIs
+
+The [`experiment/`](experiment/README.md) package exposes three shared HTTP protocols: ordered dataset questions and structured records, algorithm execution (including QTroute), and per-question/aggregate scoring. It also includes a one-question driver that calls all three APIs in sequence. The README explains configuration, request and response fields, SSE routes, and the external resources each algorithm needs. Dataset contents, indexes, model weights, credentials, and runtime logs are not included in this Git repository.
+
 The current release container reports MapQA and TourismQA as loaded datasets. Use the dataset IDs returned by the service instead of assuming every selectable dataset is present.
 
 ## Open the web interface

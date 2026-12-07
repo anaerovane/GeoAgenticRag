@@ -144,6 +144,9 @@ class IndexRegistry:
         3. 两者都有 → RRF 融合 (归一化后)
         + 可选 cross-encoder reranker 精排
         """
+        from ..llm_mode import is_component_removed
+        if is_component_removed("reranker"):
+            rerank = False
         results = []
 
         if not query or not query.strip():

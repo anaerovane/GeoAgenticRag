@@ -1,4 +1,4 @@
-"""JEV-backed Query Tree operation decisions using the frozen local 0.8B model."""
+"""Schema-constrained Query Tree operations for JEV and its no-JEV baseline."""
 from __future__ import annotations
 
 import json
@@ -71,7 +71,8 @@ class JEVTreeDecider:
                 )
         return cls(models)
 
-    def decide(self, node: dict, result: dict, original_query: str) -> dict:
+    def decide(self, node: dict, result: dict, original_query: str, *,
+               llm_client: Any = None, decision_model_id: str | None = None) -> dict:
         children = node.get("children", [])
         if not isinstance(children, list):
             raise TypeError("JEV branch snapshot children must be an array.")
@@ -362,7 +363,10 @@ class JEVTreeDecider:
                 empty_patch,
             ))
         variants.append(decision_variant("COMPLETE", empty_children, empty_patch))
+        from ..llm_mode import is_component_removed
         may_prune = (
+            not is_component_removed("pruning")
+            and
             node.get("execution_policy", "always") == "conditional"
             and tool_status in {"no_match", "no_sources", "incomplete", "no_usable_prediction"}
             and not add_child_candidates
@@ -373,14 +377,18 @@ class JEVTreeDecider:
         variants.append(decision_variant("FAIL", empty_children, empty_patch))
         variants[-1]["properties"]["selected_route_id"] = {"const": "__UNRESOLVED__"}
         schema = {"oneOf": variants}
+        pruning_instruction = (
+            "PRUNE is unavailable in this ablation; retain every planned branch. "
+            if is_component_removed("pruning") else
+            "PRUNE is only available for a conditional unresolved branch with no planned continuation or candidate. "
+        )
         fast_prompt = (
-            "You are JEV controlling one Query Tree branch. Select a route permitted for the actual tool_status, "
+            "You are controlling one Query Tree branch. Select a route permitted for the actual tool_status, "
             "then choose one allowed action. COMPLETE preserves this node and runs the selected route's children. "
             "ADD_CHILD must select exactly one supplied evidence-grounded candidate by its zero-based list index in children. "
             "When structural_limits are present, treat depth, node count, and children per parent as hard maxima; "
             "do not add a child when the candidate list is empty, and do not fill unused capacity without evidence. "
-            "PRUNE is only available for a "
-            "conditional unresolved branch with no planned continuation or candidate. A completed result with "
+            f"{pruning_instruction}A completed result with "
             "nonempty evidence must be COMPLETE. Never treat no_match, no_sources, or incomplete as success; "
             "never discard a useful result. If no declared route fits, choose FAIL. "
             "Return exactly the schema fields action, selected_route_id, children, and node_patch. "
@@ -388,7 +396,7 @@ class JEVTreeDecider:
             f"Context: {payload}\nOperation:"
         )
         report_prompt = (
-            "You are JEV, selecting a route through a fully planned Query Tree.\n"
+            "You are selecting a route through a fully planned Query Tree.\n"
             "First choose the single selected_route_id from the routes permitted by the constrained output grammar. The grammar includes only routes whose declared tool_statuses contain this result status. Its child_ids are the complete preplanned conditional path for this result. Mandatory children run automatically on every route. Never invent a route.\n"
             "A no_match, no_sources, or incomplete status must use a route explicitly declared for that status; never reinterpret it as success. Use ADD_CHILD only for an additional investigation not already represented by its planned children.\n"
             "Then choose COMPLETE to preserve this investigation and follow the selected preplanned route.\n"
@@ -397,7 +405,7 @@ class JEVTreeDecider:
             "If an evidence gap is already represented by a planned conditional child or any existing task, choose the route that activates or preserves that task. Do not add a paraphrase of it.\n"
             "The other_existing_tree_queries list contains tasks already assigned elsewhere in this Query Tree; never add one of them again. Select its existing planned branch through a declared route, or choose FAIL if no declared route can express the needed action.\n"
             "For table results, inspect structured_tool_evidence. query_matched only means a row matched a filter; it does not by itself prove that the original question was answered. Read matched_rows and check that they contain the requested entity and the requested fact. If no returned row states the requested fact, select the declared unresolved route and activate its planned child. Never infer a direct answer from unrelated rows or from a non-empty match count.\n"
-            "Choose PRUNE only for a conditional node when its result proves the branch irrelevant. Never prune an always node or use pruning to hide missing evidence or a no-match result.\n"
+            f"{pruning_instruction}Never prune an always node or use pruning to hide missing evidence or a no-match result.\n"
             "The initial tree contains all known directions, while ADD_CHILD may add a genuinely new direction discovered from returned evidence and supplied as a candidate. Do not edit a query or choose an alternate retrieval route.\n"
             "If the result cannot be represented by any declared route, choose FAIL with selected_route_id=__UNRESOLVED__; this stops the request. Never guess a route.\n"
             "Every preplanned mandatory branch must run. Missing evidence or a no-match result selects its declared unresolved route or adds a focused child only when that gap is not already covered. Counts, exhaustive lists, and absence claims require complete coverage. Do not invent facts. "
@@ -406,45 +414,64 @@ class JEVTreeDecider:
             "Operation:"
         )
         prompt = fast_prompt if QUERY_MODE.get() == "fast" else report_prompt
-        model = self._model_pool.get()
-        try:
-            raw = model.generate_json(prompt, schema=schema, max_new_tokens=192)
-        finally:
-            self._model_pool.put(model)
+        if llm_client is None:
+            model = self._model_pool.get()
+            try:
+                raw = model.generate_json(prompt, schema=schema, max_new_tokens=192)
+            finally:
+                self._model_pool.put(model)
+            actual_model_id = decision_model_id or self.model_id
+        else:
+            from ..llm_mode import invoke_llm
+            response = invoke_llm(
+                llm_client, prompt, max_tokens=192,
+                response_format={
+                    "type": "json_schema",
+                    "json_schema": {
+                        "name": "query_tree_operation",
+                        "strict": True,
+                        "schema": schema,
+                    },
+                },
+            )
+            raw = response.content.strip() if hasattr(response, "content") else str(response).strip()
+            actual_model_id = decision_model_id or str(
+                getattr(llm_client, "model_name", type(llm_client).__name__)
+            )
         try:
             decision = json.loads(raw)
         except Exception as exc:
-            raise ValueError(f"JEV returned invalid Query Tree decision JSON: {raw!r}") from exc
+            raise ValueError(f"Configured tree decision model returned invalid JSON: {raw!r}") from exc
         if not isinstance(decision, dict):
-            raise TypeError("JEV Query Tree decision must be a JSON object.")
+            raise TypeError("Query Tree decision must be a JSON object.")
         action = str(decision.get("action", "")).upper()
         if action == "FAIL":
             raise RuntimeError(
-                f"JEV could not map node {node.get('node_id')} result to a declared route: "
+                f"Configured tree decision model could not map node {node.get('node_id')} result to a declared route: "
                 f"{decision.get('reason', '')}"
             )
         if action not in {"ADD_CHILD", "COMPLETE", "PRUNE"}:
-            raise ValueError(f"JEV returned unsupported Query Tree action: {action!r}.")
+            raise ValueError(f"Tree decision model returned unsupported Query Tree action: {action!r}.")
         decision["action"] = action
         decision["reason"] = str(decision.get("reason", ""))
         selected_route_id = decision.get("selected_route_id")
         if selected_route_id not in {route["route_id"] for route in routes}:
-            raise ValueError("JEV selected a route outside the constrained route schema.")
+            raise ValueError("Tree decision model selected a route outside the constrained route schema.")
         if action == "ADD_CHILD":
             children = decision.get("children")
             if not isinstance(children, list) or len(children) != 1:
-                raise ValueError("JEV ADD_CHILD decision requires a non-empty child list.")
+                raise ValueError("ADD_CHILD decision requires a non-empty child list.")
             candidate_index = children[0]
             if isinstance(candidate_index, bool) or not isinstance(candidate_index, int):
-                raise TypeError("JEV ADD_CHILD must select a candidate by integer index.")
+                raise TypeError("ADD_CHILD must select a candidate by integer index.")
             if candidate_index < 0 or candidate_index >= len(add_child_candidates):
-                raise ValueError(f"JEV ADD_CHILD selected unavailable candidate index {candidate_index}.")
+                raise ValueError(f"ADD_CHILD selected unavailable candidate index {candidate_index}.")
             # The model chooses the candidate; application code copies the
             # exact validated object so it cannot rewrite or invent a query.
             decision["children"] = [add_child_candidates[candidate_index]]
         if action == "PRUNE" and node.get("execution_policy", "always") != "conditional":
             raise ValueError("JEV cannot PRUNE a mandatory Query Tree node.")
-        decision["decision_model"] = self.model_id
+        decision["decision_model"] = actual_model_id
         return decision
 
     def generate_json(self, *, prompt: str, schema: dict, max_new_tokens: int = 192) -> str:

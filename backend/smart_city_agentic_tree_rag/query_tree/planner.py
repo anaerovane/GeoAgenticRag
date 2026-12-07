@@ -129,28 +129,6 @@ class Planner:
         )
         depth_limit = min(6, int(os.getenv("CITY_FAST_MAX_QUERY_DEPTH", "5")))
         branch_limit = _fast_query_branch_limit() if fast_mode else 8
-        if fast_mode:
-            if os.getenv("CITY_TREE_CAPS_EXPERIMENT") == "1":
-                system_prompt = system_prompt.replace(
-                    "at least THREE task levels below the implicit root (at least FOUR levels including the root)",
-                    f"at most {depth_limit} task levels below the implicit root; this is a maximum, "
-                    "so use fewer levels when the question needs less",
-                ).replace(
-                    "at least THREE task nodes below the root",
-                    f"at most {depth_limit} task nodes on any path below the root; use fewer when justified",
-                )
-            else:
-                required_depth = min(3, depth_limit)
-                depth_words = {1: "ONE", 2: "TWO", 3: "THREE"}
-                required_word = depth_words[required_depth]
-                system_prompt = system_prompt.replace(
-                    "at least THREE task levels below the implicit root (at least FOUR levels including the root)",
-                    f"at least {required_word} task levels below the implicit root "
-                    f"(at least {required_depth + 1} levels including the root)",
-                ).replace(
-                    "at least THREE task nodes below the root",
-                    f"at least {required_word} task nodes below the root",
-                )
         # Both query modes are grounded in the same persisted Description Tree.
         # The planner may select the execution path, but it cannot invent the
         # available files or skip source inspection in report mode.
@@ -1351,6 +1329,9 @@ class Planner:
                     path = str(pointer.get("path", ""))
                     if not path:
                         raise ValueError(f"Description Tree candidate {node.node_id} has a pointer without a path.")
+                    if re.fullmatch(r"(?:file_[0-9a-f]{8}_)?additional_sources_manifest\.csv",
+                                    Path(path).name):
+                        continue
                     item = {"file": Path(path).name, "type": str(pointer.get("type", ""))}
                     if pointer.get("type") == "geosparql":
                         if os.getenv("CITY_GEOSPARQL_ENABLED", "0") != "1":
@@ -1811,44 +1792,12 @@ class Planner:
     @staticmethod
     def _validate_minimum_structure(tree: QueryTree, fast_mode: bool = False,
                                     user_query: str = "") -> None:
-        """Require the agreed minimum tree depth and evidence-supported branching."""
-        max_depth = max((node.depth for node in tree.nodes.values()), default=0)
-        structural_errors = []
-        configured_depth = min(6, int(os.getenv("CITY_FAST_MAX_QUERY_DEPTH", "5"))) if fast_mode else 3
-        caps_experiment = os.getenv("CITY_TREE_CAPS_EXPERIMENT") == "1"
-        required_depth = 0 if caps_experiment else (min(3, configured_depth) if fast_mode else 3)
-        if max_depth < required_depth:
-            structural_errors.append(
-                f"Planner produced fewer than {required_depth} query levels below the implicit root; "
-                "require real nested evidence-producing stages, not sibling-only tasks."
-            )
-        conditional = [node for node in tree.nodes.values()
-                       if node.metadata.get("execution_policy") == "conditional"]
-        # In the caps study, children are maxima and the planner may choose a
-        # linear evidence path. Do not force an artificial conditional branch
-        # when the question has only one justified continuation.
-        if not conditional and os.getenv("CITY_TREE_CAPS_EXPERIMENT") != "1":
-            structural_errors.append(
-                "Planner must include genuine conditional children with explicit if routes."
-            )
-        def completed_path(node):
-            if node.node_id == tree.root_id:
-                return True
-            parent = tree.get_node(node.parent_id)
-            if parent is None or not completed_path(parent):
-                return False
-            if node.metadata.get("execution_policy", "always") == "always":
-                return True
-            return any(node.node_id in route.get("child_ids", [])
-                       and "completed" in route.get("tool_statuses", [])
-                       for route in parent.metadata.get("outcome_routes", []))
-        if not any(node.depth >= required_depth and completed_path(node) for node in tree.nodes.values()):
-            structural_errors.append(
-                f"Planner must include {required_depth} task levels on a completed-result path; "
-                "a deep unselected or unresolved-only branch does not satisfy minimum depth."
-            )
-        if structural_errors:
-            raise ValueError(" ".join(structural_errors))
+        """Validate real dependencies without forcing filler depth or branches.
+
+        A one-source lookup can be a complete plan. Spatial computations and
+        multi-source questions still declare their producers through inputs;
+        route validation below remains responsible for any conditional work.
+        """
         dependencies = {}
         for node in tree.nodes.values():
             if node.node_id == tree.root_id:

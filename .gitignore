@@ -18,3 +18,15 @@ node_modules/
 .runtime/
 runtime/
 training/
+
+# Experiment runtime outputs and externally mounted data
+experiment/log/
+experiment/data/
+experiment/models/
+experiment/**/*.sqlite
+experiment/**/*.sqlite3
+experiment/**/*.db
+experiment/**/*.jsonl
+experiment/**/*.parquet
+experiment/**/*.pbf
+experiment/**/*.nt

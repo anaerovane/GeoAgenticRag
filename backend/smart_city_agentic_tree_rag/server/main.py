@@ -44,7 +44,7 @@ from fastapi import FastAPI, File, Form, UploadFile, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse, FileResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 from ..token_budget import count_payload_tokens
 
 logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
@@ -70,6 +70,22 @@ file_registry: dict[str, dict] = {}  # file_id → {name, path, status, node_cou
 
 
 # ─── Models ───────────────────────────────────────
+class QueryAblation(BaseModel):
+    """Per-request ablation controls that change the real query execution."""
+    model_config = ConfigDict(extra="forbid")
+
+    remove: list[Literal["reranker", "dynamic_addition", "jev", "pruning"]] = Field(
+        default_factory=list, max_length=4
+    )
+
+    @field_validator("remove")
+    @classmethod
+    def unique_components(cls, values):
+        if len(values) != len(set(values)):
+            raise ValueError("ablation.remove cannot contain duplicate components")
+        return values
+
+
 class QueryRequest(BaseModel):
     query: str
     scenario: Optional[dict] = None
@@ -77,6 +93,7 @@ class QueryRequest(BaseModel):
     dataset_id: Literal["mapqa", "tourismqa", "singapore"] = "mapqa"
     region: Optional[str] = None
     answer_format: Literal["text", "ranked_pois"] = "text"
+    ablation: QueryAblation = Field(default_factory=QueryAblation)
 
 
 # ─── Startup ──────────────────────────────────────
@@ -325,6 +342,7 @@ def run_dataset_query(selected_orchestrator, request: QueryRequest, on_event=Non
             request.query, on_event=on_event,
             prediction_scenario=request.scenario,
             mode=request.mode,
+            ablation=request.ablation.model_dump(),
         )
         result["llm_usage"] = usage_ledger.snapshot()
         return result
@@ -732,12 +750,19 @@ async def query_stream(request: QueryRequest, include_result: bool = Query(False
     selected_orchestrator = get_dataset_orchestrator(request.dataset_id)
     query_id = str(uuid.uuid4())[:12]
     query_dataset_registry[query_id] = request.dataset_id
-    event_queue.put({"event": "query_started", "data": {"query_id": query_id}})
+    event_queue.put({"event": "query_started", "data": {
+        "query_id": query_id, "dataset_id": request.dataset_id, "region": request.region,
+        "mode": request.mode, "question": request.query,
+    }})
 
     def on_event(event):
         """Orchestrator 回调: 把事件放入队列"""
         if event.get("event") == "tree":
             query_tree_registry[query_id] = event.get("data", {})
+        elif isinstance(event.get("data"), dict):
+            event["data"].setdefault("query_id", query_id)
+            event["data"].setdefault("dataset_id", request.dataset_id)
+            event["data"].setdefault("region", request.region)
         event_queue.put(event)
 
     def run_orchestrator():
@@ -772,6 +797,10 @@ async def query_stream(request: QueryRequest, include_result: bool = Query(False
                 event_queue.put({"event": "result", "data": result})
         except Exception as e:
             logger.exception("Streaming query failed for query_id=%s", query_id)
+            event_queue.put({"event": "query_stage", "data": {
+                "query_id": query_id, "dataset_id": request.dataset_id,
+                "stage": "failed", "state": "failed", "message": str(e)[:500],
+            }})
             event_queue.put({"event": "error", "data": {"message": str(e)}})
         finally:
             event_queue.put(None)  # End signal
@@ -793,7 +822,12 @@ async def query_stream(request: QueryRequest, include_result: bool = Query(False
             if event is None:
                 break
 
-            yield f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
+            # Tool results may contain backend-native scalar/container values
+            # (for example NumPy values from spatial tools). Keep the SSE
+            # stream alive through the final `result` event so CLI clients can
+            # persist the completed query artifact instead of mistaking a
+            # successful answer for a truncated stream.
+            yield f"data: {json.dumps(event, ensure_ascii=False, default=str)}\n\n"
 
     return StreamingResponse(
         event_generator(),
