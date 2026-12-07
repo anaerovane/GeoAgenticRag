@@ -178,6 +178,29 @@ GIS 文件同样只创建一个描述节点。该节点保留原始文件/图层
 
 JEV 在每个已激活节点完成 Description Tree 检索及 MainAgent 工具处理后，读取当前分支、原始问题、工具结果和预先声明的路由，输出 `selected_route_id` 及一个树操作。节点即使有子节点也会执行。必经子节点始终调度；所选 route 指向的条件子节点调度；其余条件分支保留在树中并标记为 PRUNED。
 
+### Request-scoped component ablations
+
+Both `POST /api/v1/query` and `POST /api/v1/query/stream` accept
+`{"ablation":{"remove":[...]}}`. Allowed values are `reranker`,
+`dynamic_addition`, `jev`, and `pruning`, matching the ablation experiment
+sheet. The response records the applied names in
+`ablation.removed_components`. Unknown or duplicate names are rejected.
+
+- `reranker`: disables cross-encoder reranking while preserving HNSW, BM25, and
+  RRF retrieval.
+- `dynamic_addition`: skips evidence-based follow-up candidate generation; the
+  initial planned tree still runs.
+- `jev`: replaces JEV route, tool-selection, and follow-up decisions with real
+  schema-constrained calls to the separately configured planner LLM. This arm
+  is unavailable when `CITY_LLM_PROVIDER=local-jev`.
+- `pruning`: removes the JEV `PRUNE` action and activates every preplanned
+  conditional child, including children the selected route would normally omit.
+
+The component list is request-scoped, so simultaneous baseline and ablation
+queries do not mutate shared service configuration. The Experiment QTroute
+adapter forwards the same object under `other.ablation.remove` for `/run` and
+`/run/stream`.
+
 JEV 默认直接加载本机已有的 `Qwen/Qwen3.5-0.8B`，不挂载 cityjev 或其他 adapter。默认启动 3 个独立模型实例，支持最多 3 个分支同时执行 JEV 决策；通过 `CITY_JEV_PARALLEL_INSTANCES` 与 `CITY_MAX_PARALLEL_NODES` 配置。模型缺失、语法编译或生成失败时，请求报错，不回退到其他模型或候选直通路径。输出通过 XGrammar JSON Schema 约束解码，route ID 限于当前节点已声明的路由；QueryTreeManager 再验证该路由并执行树更新，是唯一树写入者。
 
 ```bash

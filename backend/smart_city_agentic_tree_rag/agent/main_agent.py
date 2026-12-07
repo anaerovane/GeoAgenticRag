@@ -238,7 +238,9 @@ class MainAgent:
                 f"Request: {original_query}\nBranch: {node['query']}\nEvidence: "
                 + bounded_evidence_json(context, spatial_radius_m=spatial_radius_m)
             )
-            if self.jev_decider is not None and not os.getenv("CITY_JEV_ENDPOINTS", "").startswith("typesafe+"):
+            from ..llm_mode import is_component_removed
+            if (self.jev_decider is not None and not is_component_removed("jev")
+                    and not os.getenv("CITY_JEV_ENDPOINTS", "").startswith("typesafe+")):
                 generated = self.jev_decider.generate_json(
                     prompt=synthesis_prompt,
                     schema={
@@ -577,9 +579,11 @@ class MainAgent:
 
         if explicit and not isinstance(explicit, list):
             raise TypeError("follow_up_queries must be an array before JEV can review it.")
-        if self.jev_decider is None and self.llm is None:
+        from ..llm_mode import is_component_removed
+        use_jev = self.jev_decider is not None and not is_component_removed("jev")
+        if not use_jev and self.llm is None:
             raise RuntimeError("Follow-up review requires JEV.")
-        if self.jev_decider is not None or self.llm is not None:
+        if use_jev or self.llm is not None:
             evidence = {
                 "summary": result.get("summary", ""),
                 "tool_status": status,
@@ -654,7 +658,7 @@ class MainAgent:
                     },
                 },
             }
-            if self.jev_decider is not None and not os.getenv("CITY_JEV_ENDPOINTS", "").startswith("typesafe+"):
+            if use_jev and not os.getenv("CITY_JEV_ENDPOINTS", "").startswith("typesafe+"):
                 text = self.jev_decider.generate_json(
                     prompt=prompt,
                     schema=response_format["json_schema"]["schema"],
@@ -713,7 +717,7 @@ class MainAgent:
                             "Follow-up repair prompt remains above the outbound token budget after semantic "
                             "compaction; request was not sent."
                         )
-                if self.jev_decider is not None and not os.getenv("CITY_JEV_ENDPOINTS", "").startswith("typesafe+"):
+                if use_jev and not os.getenv("CITY_JEV_ENDPOINTS", "").startswith("typesafe+"):
                     repaired_text = self.jev_decider.generate_json(
                         prompt=repair_prompt,
                         schema=response_format["json_schema"]["schema"],
@@ -924,8 +928,10 @@ class MainAgent:
                     f"type={kind}, path={pointer.get('path', '')}, column={pointer.get('column', '')}, "
                     f"source={source.get('description', '')}"
                 )
-        if self.llm is None and self.jev_decider is None:
-            raise RuntimeError("MainAgent tool selection requires JEV or the configured LLM.")
+        from ..llm_mode import is_component_removed
+        use_jev = self.jev_decider is not None and not is_component_removed("jev")
+        if self.llm is None and not use_jev:
+            raise RuntimeError("MainAgent tool selection requires the configured LLM when JEV is removed.")
         geo_tool = self.tool_registry.get_tool('geo') if 'geo' in names else None
         structure_hint = ('geo also reads exact fields and objects inside retrieved JSON/GeoJSON files; '
                           if getattr(geo_tool,'lazy_enabled',False) else '')
@@ -939,7 +945,7 @@ class MainAgent:
             "document handles documents; vision handles images; tabicl fits a labeled table with an explicit target and can compare supplied baseline/scenario feature rows. "
             + structure_hint + 'Return JSON exactly as {"tool":"<one listed registered tool name>"}; do not return a sub-operation or an unlisted tool name.'
         )
-        if self.jev_decider is not None:
+        if use_jev:
             choice = self.jev_decider.select_tool(prompt=prompt, allowed_tools=sorted(compatible_names))
             logger.info("JEV selected tool %s for node %s using %s", choice, node.get("node_id"),
                         getattr(self.jev_decider, "model_id", type(self.jev_decider).__name__))

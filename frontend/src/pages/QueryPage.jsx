@@ -36,6 +36,20 @@ const MODALITY_COLORS = {
   image:  'tag-purple',
 }
 
+const STAGE_LABELS = {
+  planning: 'Planning the query tree',
+  tree_execution: 'Executing query tree branches',
+  retrieval: 'Searching the description tree',
+  tool_execution: 'Running the selected data tool',
+  follow_up_candidates: 'Checking for required follow-up branches',
+  tree_decision: 'Applying the JEV tree decision',
+  jev_decision: 'Applying the JEV tree decision',
+  answer_generation: 'Preparing the final answer',
+  completed: 'Query completed',
+  failed: 'Query failed',
+  algorithm_execution: 'Running algorithm',
+}
+
 export default function QueryPage() {
   const [query, setQuery] = useState('')
   const [queryMode, setQueryMode] = useState('fast')
@@ -45,6 +59,10 @@ export default function QueryPage() {
   const [evidence, setEvidence] = useState([])
   const [nodeDetails, setNodeDetails] = useState({})  // nodeId -> {retrieved, tool, toolResult, summary}
   const [decisions, setDecisions] = useState([])
+  const [queryStage, setQueryStage] = useState(null)
+  const [nodeStages, setNodeStages] = useState({})
+  const [descriptionTreeCatalog, setDescriptionTreeCatalog] = useState(null)
+  const [descriptionTreePaths, setDescriptionTreePaths] = useState([])
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState(null)
   const [stats, setStats] = useState({ rounds: 0, nodesTotal: 0, nodesDone: 0 })
@@ -70,6 +88,10 @@ export default function QueryPage() {
     setEvidence([])
     setNodeDetails({})
     setDecisions([])
+    setQueryStage({ stage: 'planning', state: 'started' })
+    setNodeStages({})
+    setDescriptionTreeCatalog(null)
+    setDescriptionTreePaths([])
     setStats({ rounds: 0, nodesTotal: 0, nodesDone: 0 })
 
     try {
@@ -88,10 +110,37 @@ export default function QueryPage() {
         const { event: type, data } = event
 
         switch (type) {
+          case 'query_started':
+            setQueryStage({ stage: 'planning', state: 'started', ...data })
+            break
+
+          case 'query_stage':
+            setQueryStage(data)
+            break
+
+          case 'description_tree_catalog':
+            setDescriptionTreeCatalog(data)
+            break
+
+          case 'description_tree':
+            setDescriptionTreePaths(prev => [
+              ...prev.filter(item => item.query_node_id !== data.query_node_id),
+              data,
+            ])
+            break
+
+          case 'node_stage':
+            setNodeStages(prev => ({
+              ...prev,
+              [data.node_id]: { stage: data.stage, state: data.state, elapsed_ms: data.elapsed_ms },
+            }))
+            break
+
           case 'error':
             throw new Error(data?.message || 'Query execution failed')
 
           case 'planning':
+            setQueryStage(prev => ({ ...(prev || {}), stage: 'planning', state: 'running' }))
             setStats(s => ({ ...s, rounds: s.rounds + 1 }))
             break
 
@@ -118,6 +167,20 @@ export default function QueryPage() {
             break
 
           case 'node_retrieve':
+            setDescriptionTreePaths(prev => prev.some(item => item.query_node_id === data.node_id)
+              ? prev
+              : [...prev, {
+                  query_node_id: data.node_id,
+                  retrieval_method: 'description-tree retrieval',
+                  match_count: data.retrieved_count ?? data.retrieved_nodes?.length ?? 0,
+                  empty: !data.retrieved_nodes?.length,
+                  matches: (data.retrieved_nodes || []).map(item => ({
+                    node_id: item.id,
+                    description: item.label || item.id,
+                    path: [{ node_id: item.id, description: item.label || item.id }],
+                    pointers: [],
+                  })),
+                }])
             setNodeDetails(prev => ({
               ...prev,
               [data.node_id]: {
@@ -265,6 +328,10 @@ export default function QueryPage() {
     setEvidence([])
     setNodeDetails({})
     setDecisions([])
+    setQueryStage(null)
+    setNodeStages({})
+    setDescriptionTreeCatalog(null)
+    setDescriptionTreePaths([])
     setStats({ rounds: item.rounds || 0, nodesTotal: 0, nodesDone: 0 })
     try {
       const response = await getQueryTree(item.query_id)
@@ -413,6 +480,29 @@ export default function QueryPage() {
             </div>
           )}
 
+          {(queryStage || Object.keys(nodeStages).length > 0) && (
+            <div className="mb-6 border border-ink-200 bg-white px-4 py-3">
+              <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+                <span className="text-[10px] font-mono text-ink-400 uppercase tracking-widest">Current stage</span>
+                <span className="text-xs font-medium text-ink-800">
+                  {STAGE_LABELS[queryStage?.stage] || queryStage?.stage || 'Waiting'}
+                </span>
+                <span className="text-[10px] font-mono text-ink-400">{queryStage?.state || ''}</span>
+                {queryStage?.planned_nodes != null && <span className="text-[10px] font-mono text-ink-400">{queryStage.planned_nodes} planned nodes</span>}
+                {queryStage?.completed_nodes != null && <span className="text-[10px] font-mono text-ink-400">{queryStage.completed_nodes} completed branches</span>}
+              </div>
+              {Object.keys(nodeStages).length > 0 && (
+                <div className="mt-2 flex flex-wrap gap-2">
+                  {Object.entries(nodeStages).map(([nodeId, item]) => (
+                    <span key={nodeId} className="border border-ink-100 bg-ink-50 px-2 py-1 text-[9px] font-mono text-ink-600">
+                      {nodeId} · {STAGE_LABELS[item.stage] || item.stage} · {item.state}
+                    </span>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+
           {decisions.length > 0 && (
             <div className="mb-6 border border-ink-200 bg-white rounded overflow-hidden">
               <div className="flex items-center gap-3 px-4 py-3 border-b border-ink-100">
@@ -436,6 +526,54 @@ export default function QueryPage() {
                 })}
               </div>
             </div>
+          )}
+
+          {(descriptionTreeCatalog || descriptionTreePaths.length > 0) && (
+            <section className="mb-6 border border-emerald-200 bg-white">
+              <div className="flex flex-wrap items-center gap-3 border-b border-emerald-100 px-4 py-3">
+                <span className="text-[10px] font-mono text-emerald-700 uppercase tracking-widest">Description Tree · Live retrieval</span>
+                {descriptionTreeCatalog && <span className="text-[10px] font-mono text-ink-500">{descriptionTreeCatalog.node_count} nodes · {descriptionTreeCatalog.root_count} roots</span>}
+                {descriptionTreeCatalog?.retrieval_method && <span className="ml-auto text-[9px] font-mono text-ink-400">{descriptionTreeCatalog.retrieval_method}</span>}
+              </div>
+              {descriptionTreeCatalog?.roots?.length > 0 && (
+                <div className="border-b border-ink-100 px-4 py-2 text-[10px] text-ink-500">
+                  Tree roots: {descriptionTreeCatalog.roots.map(root => root.source_file || root.description || root.node_id).join(' · ')}
+                  {descriptionTreeCatalog.roots_truncated ? ' · …' : ''}
+                </div>
+              )}
+              <div className="divide-y divide-ink-100">
+                {descriptionTreePaths.map(branch => (
+                  <div key={branch.query_node_id} className="px-4 py-3">
+                    <div className="mb-2 flex flex-wrap items-center gap-2">
+                      <span className="text-[9px] font-mono text-ink-400">Query node {branch.query_node_id}</span>
+                      <span className="text-[9px] font-mono text-ink-400">{branch.retrieval_method}</span>
+                      <span className="text-[9px] font-mono text-emerald-700">{branch.match_count} matches</span>
+                    </div>
+                    {branch.empty ? (
+                      <div className="text-[10px] text-ink-500">No description-tree nodes were retrieved for this branch.</div>
+                    ) : (
+                      <div className="space-y-2">
+                        {(branch.matches || []).map(match => (
+                          <div key={`${branch.query_node_id}-${match.node_id}`} className="border border-ink-100 bg-ink-50/50 p-2.5">
+                            <div className="mb-1 flex flex-wrap items-center gap-2 text-[10px] font-mono text-ink-700">
+                              {(match.path || []).map((part, index) => (
+                                <React.Fragment key={part.node_id}>
+                                  {index > 0 && <span className="text-ink-300">›</span>}
+                                  <span title={part.description}>{part.source_file || part.description || part.node_id}</span>
+                                </React.Fragment>
+                              ))}
+                              {Number.isFinite(match.score) && <span className="ml-auto text-emerald-700">score {match.score.toFixed(3)}</span>}
+                            </div>
+                            <div className="text-[10px] leading-relaxed text-ink-600">{match.description}</div>
+                            {match.pointers?.length > 0 && <div className="mt-1 text-[9px] font-mono text-ink-400">{match.pointers.map(pointer => pointer.path || pointer.column || pointer.field || pointer.type).join(' · ')}</div>}
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                ))}
+              </div>
+            </section>
           )}
 
           {(treeData || answer || evidence.length > 0) ? (

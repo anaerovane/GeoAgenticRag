@@ -1,0 +1,11 @@
+{
+  "example_dataset": {
+    "path": "/srv/qtroute-data/questions.jsonl",
+    "id_field": "id",
+    "question_field": "question",
+    "region_field": "region",
+    "source_field": null,
+    "gold_fields": ["answer", "answers", "gold"],
+    "metadata_fields": ["category", "difficulty"]
+  }
+}

@@ -653,12 +653,18 @@ class GeoTool(ToolInterface):
         properties = dict(feature.get("properties") or {})
         description = properties.get("Description")
         if isinstance(description, str):
-            for key, value in re.findall(
-                r"<tr\b[^>]*>\s*<th\b(?![^>]*\bcolspan\b)[^>]*>\s*(.*?)\s*</th>\s*"
-                r"<td\b[^>]*>\s*(.*?)\s*</td>",
-                description,
-                flags=re.IGNORECASE | re.DOTALL,
-            ):
+            rows = re.findall(r"<tr\b[^>]*>(.*?)</tr\s*>", description,
+                              flags=re.IGNORECASE | re.DOTALL)
+            for row in rows:
+                cells = re.fullmatch(
+                    r"\s*<th\b(?![^>]*\bcolspan\b)[^>]*>(.*?)</th\s*>\s*"
+                    r"<td\b[^>]*>(.*?)</td\s*>\s*",
+                    row,
+                    flags=re.IGNORECASE | re.DOTALL,
+                )
+                if cells is None:
+                    continue
+                key, value = cells.groups()
                 clean_key = html.unescape(re.sub(r"<[^>]*>", "", key)).strip()
                 clean_value = html.unescape(re.sub(r"<[^>]*>", "", value)).strip()
                 # KML exports often include a heading row as a <th colspan>

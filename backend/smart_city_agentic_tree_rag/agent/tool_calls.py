@@ -1,6 +1,7 @@
 """Model tool calls for query tree execution."""
 import json
 import os
+import re
 
 from langchain_core.messages import HumanMessage, ToolMessage
 
@@ -138,15 +139,37 @@ def execute_model_tool(llm, name, tool, kwargs, task, *, memory=None, operation_
             messages[0] = HumanMessage(content=messages[0].content + "\nShared peer notes "
                                        "(check applicability): " + json.dumps(notes, ensure_ascii=False))
 
+    from ..tools.sql_audit import sql_attempts
+
+    execution_records = []
+
+    def run_executor(call, arguments):
+        attempts = []
+        record = {"call_id": call["id"], "arguments": call["args"], "sql_attempts": attempts}
+        execution_records.append(record)
+        token = sql_attempts.set(attempts)
+        try:
+            response = tool.execute(**arguments)
+            if isinstance(response, dict):
+                record.update(status=response.get("status"), summary=response.get("summary"),
+                              error=response.get("error"))
+            return response
+        except Exception as exc:
+            record.update(status="error", error_type=type(exc).__name__, error=str(exc)[:1200])
+            raise
+        finally:
+            sql_attempts.reset(token)
+
     available.extend(schema for schema, _ in secondary_tools.values())
     reply, call = _request(llm, messages, available)
-    result = run_secondary(call) if call["name"] in secondary_tools else tool.execute(**kwargs)
+    result = run_secondary(call) if call["name"] in secondary_tools else run_executor(call, kwargs)
     if not isinstance(result, dict):
         return result
     if result.get("data") is not None:
         evidence_ids.add(call["id"])
     audit = [{"id": call["id"], "name": call["name"], "arguments": call["args"]}]
     result["model_tool_calls"] = audit
+    result["tool_execution_records"] = execution_records
     data = result.get("data")
     evidence = {"status": result.get("status"), "data": data,
                 "summary": result.get("summary")}
@@ -214,12 +237,20 @@ def execute_model_tool(llm, name, tool, kwargs, task, *, memory=None, operation_
     completion = None
     successful_execution = result.get("status") in {"completed", "verified"}
     messages.insert(0, HumanMessage(content=(
-        "Work on this node until its task is supported by tool evidence. "
-        "Use counts and fields already returned to complete a retrieval task. Downstream nodes receive the "
-        "full tool result. If more evidence is needed, use refine_query to express a new filter, projection, "
-        "or aggregate; do not repeat an equivalent query. When a location is ambiguous, preserve the ambiguity "
-        "unless the question supplies evidence to narrow it. "
-        "Report incomplete when the required evidence is missing."
+        "After each tool result, decide whether this node's evidence requirement is met. "
+        "If met, immediately emit the tool call complete_task with arguments "
+        '{"status":"completed","reason":"state the verified result and its source"}. '
+        "A truncated preview does not mean the underlying query failed or lost rows. "
+        "Downstream nodes receive the full result. For a node that only retrieves records for another node, "
+        "use the tool status, count and fields to confirm retrieval without reconstructing every row. "
+        "If a required fact is still missing, identify that fact and change the actual query: "
+        "add a meaningful filter, select the needed fields, or aggregate at the source. "
+        "Emit the tool call refine_query with arguments "
+        '{"query":"write the revised operation and the concrete condition or aggregation"}, '
+        "or use a more specific registered tool. Do not resubmit an equivalent query or merely change "
+        "the order or page size unless order or paging is required by the task. "
+        "If available tools cannot close the evidence gap, emit complete_task with status incomplete "
+        "and explain the gap. Use structured tool calls for all these actions."
         + (" Share reusable findings promptly with memory_write. Peer notes are leads; "
            "verify their source and applicability before relying on them." if memory is not None else "")
     )))
@@ -291,12 +322,13 @@ def execute_model_tool(llm, name, tool, kwargs, task, *, memory=None, operation_
             if "operation_query" in revised_kwargs:
                 revised_kwargs["operation_query"] = revised_query
             try:
-                revised = tool.execute(**revised_kwargs)
-            except (InvalidToolCall, ValueError):
-                output = {"truncated": True, "error": "The executor rejected the revised operation."}
+                revised = run_executor(call, revised_kwargs)
+            except (InvalidToolCall, ValueError) as exc:
+                output = {"error": str(exc)[:1200], "error_type": type(exc).__name__}
                 continue
             if not isinstance(revised, dict) or revised.get("error") or revised.get("status") == "error":
-                output = {"truncated": True, "error": "Refined query failed. Adjust its filters or operation."}
+                output = {"error": str((revised.get("error") or revised.get("summary") or "Refined query failed.")
+                                       if isinstance(revised, dict) else "Invalid tool response")[:1200]}
                 continue
         if revised.get("data") is not None:
             evidence_ids.add(call["id"])
@@ -338,11 +370,52 @@ def invoke_operation(llm, prompt, *, response_format, **options):
         "name": name, "description": "Submit the operation to execute on the bound data.",
         "strict": True, "parameters": schema,
     }}]
+    model = str(getattr(llm, "model_name", "")).casefold()
+    base_url = str(getattr(llm, "openai_api_base", None) or getattr(llm, "base_url", "")).casefold()
+    mimo_native_calls = model.startswith("mimo") and "xiaomimimo.com" in base_url
     for attempt in range(2):
-        reply = invoke_llm(llm, prompt, tools=tools,
-                           tool_choice={"type": "function", "function": {"name": name}},
-                           **options)
+        request_options = dict(options)
+        if mimo_native_calls:
+            # The MiMo Token Plan endpoint accepts tool_choice as a string and
+            # can put its explicit <tool_call> envelope in message content when
+            # response_format is also requested. The strict function schema
+            # remains attached to the tool and is validated below.
+            request_options.pop("response_format", None)
+            reply = invoke_llm(llm, prompt, tools=tools, tool_choice="auto", **request_options)
+        else:
+            reply = invoke_llm(llm, prompt, tools=tools,
+                               tool_choice={"type": "function", "function": {"name": name}},
+                               **request_options)
         calls = getattr(reply, "tool_calls", []) or []
+        if mimo_native_calls and not calls:
+            content = getattr(reply, "content", "")
+            match = re.fullmatch(
+                r"\s*<tool_call>\s*<function=([A-Za-z0-9_-]+)>(.*?)</function>\s*</tool_call>\s*",
+                content if isinstance(content, str) else "", re.DOTALL,
+            )
+            if match and match.group(1) == name:
+                arguments = {}
+                body = match.group(2)
+                parameters = list(re.finditer(
+                    r"<parameter=([A-Za-z0-9_-]+)>(.*?)</parameter>", body, re.DOTALL,
+                ))
+                consumed = "".join(item.group(0) for item in parameters)
+                if parameters and re.sub(r"\s+", "", body.replace(consumed, "")) == "":
+                    for item in parameters:
+                        key, raw_value = item.group(1), item.group(2).strip()
+                        if key in arguments:
+                            arguments = {}
+                            break
+                        try:
+                            arguments[key] = json.loads(raw_value)
+                        except json.JSONDecodeError:
+                            arguments[key] = raw_value
+                    if arguments and validator.is_valid(arguments):
+                        return SimpleNamespace(
+                            content=json.dumps(arguments, ensure_ascii=False),
+                            response_metadata={**(getattr(reply, "response_metadata", {}) or {}),
+                                               "tool_call_adapter": "mimo_native_markup"},
+                        )
         if len(calls) == 1:
             call = calls[0]
             if call.get("id") and call.get("name") == name and validator.is_valid(call.get("args")):

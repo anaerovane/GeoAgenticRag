@@ -126,18 +126,36 @@ class Orchestrator:
         self.EvidenceTree = EvidenceTree
 
     def run(self, user_query: str, on_event: Optional[callable] = None,
-            prediction_scenario: Optional[dict] = None, mode: str = "report") -> dict:
-        from ..llm_mode import QUERY_MODE
+            prediction_scenario: Optional[dict] = None, mode: str = "report",
+            ablation: Optional[dict] = None) -> dict:
+        from ..llm_mode import QUERY_ABLATION, QUERY_MODE
         if mode not in {"fast", "report"}:
             raise ValueError("mode must be fast or report")
-        token = QUERY_MODE.set(mode)
+        ablation = {} if ablation is None else ablation
+        if not isinstance(ablation, dict) or set(ablation) - {"remove"}:
+            raise ValueError("ablation accepts only a 'remove' array")
+        removed = ablation.get("remove", [])
+        allowed = {"reranker", "dynamic_addition", "jev", "pruning"}
+        if (not isinstance(removed, list)
+                or any(not isinstance(item, str) or item not in allowed for item in removed)
+                or len(set(removed)) != len(removed)):
+            raise ValueError("ablation.remove must contain unique values from reranker, dynamic_addition, jev, pruning")
+        if "jev" in removed and (
+                self.main_agent.llm is None
+                or os.getenv("CITY_LLM_PROVIDER", "longcat").strip().lower() == "local-jev"
+                or type(self.main_agent.llm).__name__ == "JEVChatModel"):
+            raise ValueError("Removing JEV requires a separately configured non-JEV planner/answer LLM provider.")
+        mode_token = QUERY_MODE.set(mode)
+        ablation_token = QUERY_ABLATION.set(frozenset(removed))
         try:
-            return self._run_request(user_query, on_event, prediction_scenario)
+            return self._run_request(user_query, on_event, prediction_scenario, removed)
         finally:
-            QUERY_MODE.reset(token)
+            QUERY_ABLATION.reset(ablation_token)
+            QUERY_MODE.reset(mode_token)
 
     def _run_request(self, user_query: str, on_event: Optional[callable] = None,
-                     prediction_scenario: Optional[dict] = None) -> dict:
+                     prediction_scenario: Optional[dict] = None,
+                     ablation: Optional[list[str]] = None) -> dict:
         run_started = perf_counter()
         logger.info("=== 开始处理查询: %s ===", user_query[:80])
 
@@ -145,6 +163,7 @@ class Orchestrator:
             if on_event:
                 on_event({"event": event_type, "data": data})
 
+        emit("query_stage", {"stage": "planning", "state": "started"})
         emit("planning", {"message": "Planning investigation..."})
         tree_manager = self.QueryTreeManager(self.planner)
         planning_started = perf_counter()
@@ -154,6 +173,18 @@ class Orchestrator:
         # do not silently raise the budget just because the initial plan is wide.
         run_execution_budget = self.max_node_executions
         logger.info("初始 Query Tree: %s 个节点", len(tree_manager.snapshots()))
+        description_roots = self.description_tree.store.get_root_nodes()
+        emit("description_tree_catalog", {
+            "node_count": self.description_tree.store.count_nodes(),
+            "root_count": len(description_roots),
+            "roots": [{"node_id": node.node_id, "description": node.description[:180],
+                       "source_file": node.source_file, "modality": node.modality}
+                      for node in description_roots[:30]],
+            "roots_truncated": len(description_roots) > 30,
+            "retrieval_method": "flat_hybrid_search",
+        })
+        emit("query_stage", {"stage": "planning", "state": "completed",
+                             "planned_nodes": len(tree_manager.snapshots())})
         emit("tree", initial_tree)
 
         evidence_tree = self.EvidenceTree()
@@ -163,6 +194,7 @@ class Orchestrator:
         from ..geo_json_retrieval.request_cache import RequestMemo
         from .query_memory import QueryMemory
         operation_cache = RequestMemo()
+        removed_components = frozenset(ablation or [])
         query_memory = QueryMemory()
 
         def attach_evidence(node_id: str, result: dict) -> list[str]:
@@ -202,11 +234,40 @@ class Orchestrator:
                 {"id": source.get("node_id", ""), "label": str(source.get("description", ""))[:100]}
                 for source in sources[:10]
             ]
-            if items:
-                emit("node_retrieve", {"node_id": node_id, "retrieved_nodes": items})
+            matches = []
+            for source in sources[:10]:
+                source_id = str(source.get("node_id", ""))
+                node = self.description_tree.get_node(source_id) if source_id else None
+                path = []
+                visited = set()
+                while node is not None and node.node_id not in visited and len(path) < 32:
+                    visited.add(node.node_id)
+                    path.append({"node_id": node.node_id, "description": str(node.description)[:180],
+                                 "source_file": node.source_file, "modality": node.modality})
+                    node = self.description_tree.get_node(node.parent_id) if node.parent_id else None
+                path.reverse()
+                matches.append({
+                    "node_id": source_id,
+                    "description": str(source.get("description", ""))[:300],
+                    "score": source.get("score"),
+                    "source_file": next((part["source_file"] for part in reversed(path)
+                                          if part.get("source_file")), ""),
+                    "pointers": [{key: pointer.get(key) for key in ("type", "path", "column", "field", "table")
+                                  if pointer.get(key) is not None}
+                                 for pointer in source.get("pointers", [])[:8]],
+                    "path": path,
+                })
+            emit("node_retrieve", {"node_id": node_id, "retrieved_nodes": items,
+                                   "retrieved_count": len(sources)})
+            emit("description_tree", {"query_node_id": node_id,
+                                       "retrieval_method": "flat_hybrid_search",
+                                       "match_count": len(sources), "matches": matches,
+                                       "empty": not bool(matches)})
 
         def reconcile_source_lookup_route(node: dict, result: dict, decision: dict) -> dict:
             """Keep JEV's declared route consistent with deterministic exact-row evidence."""
+            if "jev" in removed_components:
+                return decision
             if os.environ.get("CITY_ROUTE_EXPERIMENT") == "random":
                 return decision
             task = str(node.get("query", ""))
@@ -275,7 +336,9 @@ class Orchestrator:
                                 "elapsed_ms": timing["main_agent_tool_ms"]})
             started = perf_counter()
             emit("node_stage", {"node_id": node_id, "stage": "follow_up_candidates", "state": "started"})
-            if deterministic_anchor:
+            if "dynamic_addition" in removed_components:
+                result["follow_up_candidates"] = []
+            elif deterministic_anchor:
                 result["follow_up_candidates"] = []
             else:
                 try:
@@ -296,14 +359,25 @@ class Orchestrator:
             emit("node_stage", {"node_id": node_id, "stage": "follow_up_candidates", "state": "completed",
                                 "elapsed_ms": timing["follow_up_candidate_ms"]})
             started = perf_counter()
-            emit("node_stage", {"node_id": node_id, "stage": "jev_decision", "state": "started"})
-            decision = self.jev_tree_decider.decide(node, result, user_query)
-            result["jev_tree_decision"] = decision
+            emit("node_stage", {"node_id": node_id, "stage": "tree_decision", "state": "started"})
+            if "jev" in removed_components:
+                decision = self.jev_tree_decider.decide(
+                    node, result, user_query, llm_client=self.main_agent.llm,
+                    decision_model_id=(
+                        "ablation:planner-llm-no-jev:" +
+                        str(getattr(self.main_agent.llm, "model_name", type(self.main_agent.llm).__name__))
+                    ),
+                )
+            else:
+                decision = self.jev_tree_decider.decide(node, result, user_query)
+            result["tree_decision"] = decision
+            if "jev" not in removed_components:
+                result["jev_tree_decision"] = decision
             proposals = [decision]
-            timing["jev_decision_ms"] = (perf_counter() - started) * 1000
-            logger.info("Branch %s JEV decision completed in %.1f ms", node_id, timing["jev_decision_ms"])
-            emit("node_stage", {"node_id": node_id, "stage": "jev_decision", "state": "completed",
-                                "elapsed_ms": timing["jev_decision_ms"]})
+            timing["tree_decision_ms"] = (perf_counter() - started) * 1000
+            logger.info("Branch %s tree-control decision completed in %.1f ms", node_id, timing["tree_decision_ms"])
+            emit("node_stage", {"node_id": node_id, "stage": "tree_decision", "state": "completed",
+                                "elapsed_ms": timing["tree_decision_ms"]})
             timing['completed_at_ms'] = (perf_counter() - run_started) * 1000
             result["execution_timing"] = {key: round(value, 3) for key, value in timing.items()}
             return result, proposals, decision
@@ -317,6 +391,9 @@ class Orchestrator:
                     if executed_count + len(futures) >= run_execution_budget:
                         break
                     tree_manager.mark_running(node["node_id"])
+                    emit("query_stage", {"stage": "tree_execution", "state": "running",
+                                         "active_node_ids": [*([item.get("node_id") for item in futures.values()]),
+                                                             node["node_id"]]})
                     emit("node_start", {
                         "node_id": node["node_id"], "query": node["query"], "target": node.get("target", ""),
                         "modality": node.get("modality", "text"), "expected_tool": node.get("expected_tool", ""),
@@ -342,7 +419,9 @@ class Orchestrator:
                     corrected_decision = reconcile_source_lookup_route(node, result, decision)
                     if corrected_decision is not decision:
                         decision = corrected_decision
-                        result["jev_tree_decision"] = decision
+                        result["tree_decision"] = decision
+                        if "jev" not in removed_components:
+                            result["jev_tree_decision"] = decision
                         proposals = [decision]
                     tree_manager.record_result(node_id, result)
                     evidence_ids = attach_evidence(node_id, result)
@@ -360,15 +439,20 @@ class Orchestrator:
                         "evidence_ids": evidence_ids,
                         "error": result.get("error", ""),
                         "evidence_gaps": evidence_gaps,
-                        "jev_tree_decision": result.get("jev_tree_decision", {}),
-                        "decision_model": self.jev_tree_decider.model_id,
+                        "tree_decision": result.get("tree_decision", {}),
+                        **({"jev_tree_decision": result["jev_tree_decision"]}
+                           if "jev_tree_decision" in result else {}),
+                        "decision_model": decision.get("decision_model", self.jev_tree_decider.model_id),
                         "node_proposals": proposals,
                         "execution_timing": result.get("execution_timing", {}),
                     })
                     emit("node_done", {"node_id": node_id, "summary": str(result.get("summary", ""))[:300]})
 
-                    # JEV decides the branch operation; only QueryTreeManager mutates the tree.
-                    applied = tree_manager.apply_decision(node_id, decision)
+                    # The configured decision model proposes an operation; only QueryTreeManager mutates the tree.
+                    applied = tree_manager.apply_decision(
+                        node_id, decision,
+                        preserve_unselected_branches="pruning" in removed_components,
+                    )
                     for child in applied.get("added", []):
                         emit("node_added", {"parent_id": node_id, "node": child})
                     if applied.get("updated"):
@@ -379,7 +463,7 @@ class Orchestrator:
                     emit("node_decision", {
                         "node_id": node_id, "action": applied["action"],
                         "reason": applied.get("reason", ""), "status": tree_manager.node_snapshot(node_id).get("status"),
-                        "decision_model": self.jev_tree_decider.model_id,
+                        "decision_model": decision.get("decision_model", self.jev_tree_decider.model_id),
                         "operation_proposals": proposals,
                         "tree": tree_manager.structure(),
                     })
@@ -411,9 +495,13 @@ class Orchestrator:
             logger.error("Unfinished Query Tree node state: %s",
                          json.dumps(unfinished_details, ensure_ascii=False, default=str))
             raise RuntimeError(f"Unfinished Query Tree nodes remain: {unfinished}; missing inputs or execution budget cannot produce a completed answer.")
+        emit("query_stage", {"stage": "answer_generation", "state": "started",
+                             "completed_nodes": executed_count})
         answer_started = perf_counter()
         answer = self._generate_answer(user_query, evidence_tree, executed_nodes)
         answer_generation_ms = (perf_counter() - answer_started) * 1000
+        emit("query_stage", {"stage": "answer_generation", "state": "completed",
+                             "elapsed_ms": round(answer_generation_ms, 3)})
         evidence_ids = [
             node.node_id for node in evidence_tree.nodes.values()
             if node.evidence_type.value in {"tool_result", "retrieval"}
@@ -443,14 +531,15 @@ class Orchestrator:
                      {"category_verification": category_verification} if category_verification else None)
             if basis:
                 answer_basis[json.dumps(basis, ensure_ascii=False, sort_keys=True, default=str)] = basis
-        return {
+        result = {
             "answer": answer,
-            "short_term_memory": query_memory.snapshot(),
+            "short_term_memory": query_memory.snapshot() if query_memory is not None else [],
+            "ablation": {"removed_components": sorted(removed_components)},
             "answer_basis": list(answer_basis.values()),
             "evidence_report": evidence_tree.generate_report(),
             "evidence_conclusion": evidence_tree.get_structured_conclusion(),
             "query_tree": tree_manager.structure(),
-            # Preserve actual branch outputs and JEV route decisions for the
+            # Preserve actual branch outputs and tree-control decisions for the
             # run artifact. query_tree alone only contains summaries and IDs.
             "execution_trace": [
                 {
@@ -458,7 +547,7 @@ class Orchestrator:
                     "planner_key": item.get("planner_key", ""),
                     "query": item.get("query", ""),
                     "result": item.get("result", {}),
-                    "jev_decision": item.get("decision", {}),
+                    "tree_decision": item.get("decision", {}),
                     "operation_proposals": item.get("operation_proposals", []),
                 }
                 for item in executed_nodes
@@ -472,6 +561,9 @@ class Orchestrator:
                                  "branches": [{"node_id": item["node_id"], **item["result"].get("execution_timing", {})}
                                               for item in executed_nodes]},
         }
+        emit("query_stage", {"stage": "completed", "state": "completed",
+                             "completed_nodes": executed_count, "rounds": len(executed_nodes)})
+        return result
 
     def _generate_answer(self, user_query: str, evidence_tree: Any, executed_nodes: list[dict]) -> str:
         if not self.main_agent.llm:
