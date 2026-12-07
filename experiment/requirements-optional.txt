@@ -1,0 +1,7 @@
+# Install only the groups needed by the selected algorithm.
+torch>=2.2
+transformers>=4.40
+safetensors>=0.4
+sentence-transformers>=3.0
+numpy>=1.26
+requests>=2.31

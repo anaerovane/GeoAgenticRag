@@ -143,8 +143,9 @@ class QueryTreeManager:
             raise KeyError(f"Cannot attach evidence to missing Query Tree node: {node_id!r}.")
         node.metadata["evidence_ids"] = list(evidence_ids)
 
-    def apply_decision(self, node_id: str, decision: dict) -> dict:
-        """Validate and apply a JEV-proposed operation; this class alone mutates the tree."""
+    def apply_decision(self, node_id: str, decision: dict, *,
+                       preserve_unselected_branches: bool = False) -> dict:
+        """Validate and apply a tree operation; this class alone mutates the tree."""
         tree = self._require_tree()
         node = tree.get_node(node_id)
         if node is None:
@@ -157,6 +158,8 @@ class QueryTreeManager:
         action = str(decision.get("action", "")).upper()
         if action not in {"UPDATE_NODE", "ADD_CHILD", "PRUNE", "DELETE_NODE", "CONTINUE", "COMPLETE"}:
             raise ValueError(f"Unsupported or missing Query Tree action: {action!r}.")
+        if preserve_unselected_branches and action in {"PRUNE", "DELETE_NODE"}:
+            raise ValueError("PRUNE and DELETE_NODE are disabled by the no-pruning ablation.")
         reason = str(decision.get("reason", ""))
         if action in {"PRUNE", "DELETE_NODE"} and node.metadata.get("execution_policy", "always") == "always":
             raise ValueError(f"Mandatory Query Tree node {node_id} cannot be pruned.")
@@ -174,6 +177,8 @@ class QueryTreeManager:
             if child and child.metadata.get("execution_policy", "always") == "always"
         }
         activate_children = mandatory_children | set(selected_children)
+        if preserve_unselected_branches:
+            activate_children = set(direct_children)
         if action in {"PRUNE", "DELETE_NODE"}:
             activate_children = set()
         added = []
